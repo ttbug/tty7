@@ -2555,7 +2555,7 @@ impl Tty7App {
                         brand_track.opacity(0.45 * fade),
                     );
                 }
-                for t in [0.21, 0.27] {
+                for t in [0.47, 0.53] {
                     let at = orbit(t, 0.);
                     for (radius, alpha) in [(6., 0.04), (4.4, 0.08), (2.7, 0.22), (1.6, 0.90)] {
                         dot(at, radius, brand_glow.opacity(alpha));

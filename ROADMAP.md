@@ -6,6 +6,7 @@
 
 ## 已完成
 
+- 品牌区弧线上的两个青色光点已从左侧移至曲线 47％、53％ 位置，保持间距并关于曲线中点对称。侧边栏 65 项测试、格式和差异检查通过，真实桌面观感待确认。
 - 已参考截图重绘侧边栏品牌区弧线：22px 高度内叠加主轨道与两条暗色辅助轨道，两端渐隐；沿主轨道分布细小节点，并加入两个带浅色亮芯与多层柔光的高亮节点。轨道与光点颜色从当前主题派生，随侧边栏宽度自适应；侧边栏 65 项测试、格式和差异检查通过，真实桌面观感待确认。
 - 侧边栏 `xview` 下方已从版本号改为品牌副标题，复用现有国际化文案，中文精确显示「All In One 终端工作台」。侧边栏与国际化共 73 项测试、格式和差异检查通过。
 - 已将侧边栏树连线由色块与边框拼接改为项目卡片级连续路径：使用约 8px 相切圆弧，按会话实际高度对齐头像中心，并统一 `Files & Diff` 圆点与树干位置；公共树干只绘制一次。运行分支使用主题强调色柔光与约 1.5 秒一轮的流光，光段加长至 40px、柔光加宽至 10px，并加入浅色亮芯、整条运行连线与头像连接点的呼吸亮起；等待分支使用主题警告色常亮，完成／空闲／休眠恢复灰线。每个窗口共用一个单次定时器，约 24fps 按需刷新，仅在运行节点可见且窗口活跃时续帧。侧边栏 65 项测试（含圆弧连续性、混合行高头像对齐与动画续帧条件回归）、格式和差异检查通过；初版主程序编译检查通过，真实桌面观感与 GPU 开销待确认，未重新打包 DMG／ZIP。
@@ -79,6 +80,7 @@
 
 ## 最近验证
 
+- 2026-11-30 品牌区双光点居中：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（65 passed）、`cargo fmt --check` 和 `git diff --check` 通过；未进行真实桌面视觉确认，未重新打包 DMG／ZIP。
 - 2026-11-30 18:18 品牌区多层轨道弧线的 Apple Silicon DMG／ZIP：`cargo build --release --locked --target aarch64-apple-darwin`（7m44s，仅既有 `download_file` 未使用警告）与 `cargo build --release --locked --features updater --bin tty7-updater --target aarch64-apple-darwin` 通过；`bash .github/scripts/bundle-macos.sh aarch64-apple-darwin arm64`（hdiutil 沙箱外执行）生成 `dist/tty7-26.10.0-macos-arm64.dmg`（38585369 bytes，SHA-256 `6fdcdf46d1a33ef76fdbbc031301c5fea21667656839fd5f51b84a857df22234`）与同目录 ZIP（33634313 bytes，SHA-256 `e67725fde16b2f045a14b8609280731e7a85eb47566dd47c24db1c20c21c5799`）。DMG CRC VALID、ZIP 完整性、只读挂载含 `tty7.app` 与 `/Applications` 入口、`CFBundleShortVersionString=26.10.0`、三个 thin arm64 可执行文件、ad-hoc `codesign --verify --deep --strict` 及包内／release `dwarfdump` UUID 比对（tty7-app `0CDFD7F4-13B5-3BF6-AF7D-DF65C9F0855C`、tty7 `073A9F39-FDF9-353C-8182-069B392E6F83`、tty7-updater `40728CE2-0C11-3B30-BBDD-BA3D6F9C7F2E`）均通过；旧 `dist/` 备份至 `.tmp/dmg-build/prev-dist-20261130-180939/`；未进行 Developer ID 签名或公证，未启动桌面窗口做视觉确认。
 - 2026-11-30 18:07 品牌区多层轨道弧线：使用两个相切的二次曲线半弧分别实现两端渐隐，新增辅助轨道、轨道小点与双高亮光点，绘制高度从 12px 增至 22px。`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（65 passed）、`cargo fmt --check` 和 `git diff --check` 通过；未启动真实桌面窗口做截图比对，未重新打包。
 - 2026-11-30 18:03 侧边栏品牌副标题：版本号渲染改为 `SidebarProductTagline`，中文调整为「All In One 终端工作台」。`cargo test --bin tty7-app --offline -- ui::tab_sidebar:: ui::i18n::`（73 passed）、`cargo fmt --check` 和 `git diff --check` 通过；未重新打包。
