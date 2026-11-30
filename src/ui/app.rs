@@ -894,6 +894,56 @@ impl Tab {
         self.agent_row(cx).map(|(_, status)| status)
     }
 
+    /// Returns `(model_label, since_ms)` for the tab's most urgent coding-agent
+    /// pane, if any. `model_label` combines the reported model id and optional
+    /// effort level (e.g. `claude-sonnet-4 · high`); `since_ms` is the Unix
+    /// timestamp in milliseconds when the agent last changed status.
+    pub(crate) fn agent_session_meta(&self, cx: &App) -> (Option<String>, Option<u64>) {
+        use crate::core::cli_agent::AgentStatus;
+        fn urgency(status: AgentStatus) -> u8 {
+            match status {
+                AgentStatus::Waiting => 3,
+                AgentStatus::Working => 2,
+                AgentStatus::Done => 1,
+                AgentStatus::Idle => 0,
+            }
+        }
+        let best = self
+            .pane
+            .terminals()
+            .into_iter()
+            .filter_map(|leaf| {
+                let view = leaf.read(cx);
+                let _agent = view.agent()?;
+                let session = view.agent_session()?;
+                Some((urgency(session.status), session))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, session)| session);
+
+        let Some(session) = best else {
+            return (None, None);
+        };
+        let model = session
+            .readout
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effort = session
+            .readout
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model_label = match (model, effort) {
+            (Some(m), Some(e)) => Some(format!("{m} · {e}")),
+            (Some(m), None) => Some(m.to_string()),
+            _ => None,
+        };
+        (model_label, session.since_ms)
+    }
+
     pub(crate) fn agent_unread_count(&self, cx: &App) -> usize {
         use crate::core::cli_agent::AgentStatus;
         if self.agent_status(cx) != Some(AgentStatus::Done) {
@@ -1062,6 +1112,7 @@ pub struct Tty7App {
     pub(crate) home_cursor_on: bool,
     /// The blink phase of a working agent's status dot.
     pub(crate) working_dot_on: bool,
+    pub(crate) sidebar_tree_pulse: Rc<crate::ui::tab_sidebar::SidebarTreePulse>,
     pub(crate) shells: ShellInventory,
     pub(crate) shells_host: HostId,
     pub(crate) loopback_panel: LoopbackForwardPanelState,
@@ -1772,6 +1823,7 @@ impl Tty7App {
             home_focus: cx.focus_handle(),
             home_cursor_on: true,
             working_dot_on: true,
+            sidebar_tree_pulse: Rc::default(),
             shells: ShellInventory::default(),
             shells_host: HostId::LOCAL,
             loopback_panel: LoopbackForwardPanelState {

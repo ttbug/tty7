@@ -33,7 +33,7 @@ pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 180.;
 
 const GRAB_HANDLE_W: f32 = 48.;
 
-const ROW_GAP: f32 = 1.;
+const ROW_GAP: f32 = 2.;
 
 /// What marks a kept group, and what the header button that keeps one reads.
 ///
@@ -49,26 +49,300 @@ const PIN_MARK_SIZE: f32 = 11.;
 /// A single-line tab row: one line of `text_sm` and a little air.
 const ROW_HEIGHT: f32 = 30.;
 
-const SESSION_ROW_HEIGHT: f32 = 64.;
-const SESSION_ROW_HEADER_Y: f32 = 18.;
+const SESSION_ROW_HEIGHT: f32 = 54.;
+const FILES_ROW_HEIGHT: f32 = 26.;
 const BRANCH_CHROME: f32 = 23.;
 
-/// The air between two groups — what makes a group a group without a box.
-const GROUP_GAP: f32 = 16.;
+/// The spacing between project cards.
+const GROUP_GAP: f32 = 10.;
 
-/// A group heading's line.
-const HEADER_HEIGHT: f32 = 38.;
+/// A group card heading's line.
+const HEADER_HEIGHT: f32 = 34.;
 
-/// The group heading's line: 13px at the default size.
-const HEADER_REM: f32 = 13. / 16.;
+/// The group heading's line: 12px at the default size.
+const HEADER_REM: f32 = 12. / 16.;
 
-const HEADER_NAME_REM: f32 = 14. / 16.;
+const HEADER_NAME_REM: f32 = 13. / 16.;
 
-/// The row's branch line: 11.5px at the default size.
-const META_REM: f32 = 11.5 / 16.;
+/// The row's metadata line: 11px at the default size.
+const META_REM: f32 = 11. / 16.;
 
 /// The rail's side inset, for its header tiles, controls and rows alike.
-const RAIL_INSET: f32 = 12.;
+const RAIL_INSET: f32 = 10.;
+const TREE_PULSE_LENGTH: f32 = 40.;
+
+/// One clock per window, armed only by a visible working branch during paint.
+/// Unlike a repeating animation, this stops when the sidebar is hidden or folded.
+pub(crate) struct SidebarTreePulse {
+    epoch: std::time::Instant,
+    pending: Cell<bool>,
+}
+
+impl Default for SidebarTreePulse {
+    fn default() -> Self {
+        Self {
+            epoch: std::time::Instant::now(),
+            pending: Cell::new(false),
+        }
+    }
+}
+
+impl SidebarTreePulse {
+    fn request_frame(self: &Rc<Self>, window: &Window, cx: &mut gpui::App) {
+        if !window.is_window_active() || self.pending.replace(true) {
+            return;
+        }
+        let clock = self.clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(42))
+                .await;
+            clock.pending.set(false);
+            let _ = handle.update(cx, |_, window, _| {
+                if window.is_window_active() {
+                    window.refresh();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TreeBranch {
+    x: f32,
+    root_y: f32,
+    tip: gpui::Point<Pixels>,
+    radius: f32,
+}
+
+impl TreeBranch {
+    fn for_row(row: Bounds<Pixels>, root_y: f32, scale: f32) -> Self {
+        let x = row.left().as_f32() + row_metrics::ROW_PAD + row_metrics::TREE_X;
+        let x = ((x - 0.5) * scale).round() / scale + 0.5;
+        let tip = gpui::point(
+            row.left() + px(row_metrics::ROW_PAD + row_metrics::TREE + row_metrics::GAP),
+            row.center().y,
+        );
+        Self::new(x, root_y.min(tip.y.as_f32()), tip)
+    }
+
+    fn new(x: f32, root_y: f32, tip: gpui::Point<Pixels>) -> Self {
+        Self {
+            x,
+            root_y,
+            tip,
+            radius: 8_f32
+                .min(tip.y.as_f32() - root_y)
+                .min(tip.x.as_f32() - x)
+                .max(0.),
+        }
+    }
+
+    fn vertical(self) -> f32 {
+        self.tip.y.as_f32() - self.radius - self.root_y
+    }
+
+    fn length(self) -> f32 {
+        self.vertical() + self.radius * std::f32::consts::FRAC_PI_2 + self.tip.x.as_f32()
+            - self.x
+            - self.radius
+    }
+
+    /// Arc-length coordinates keep the light moving at the same speed through the elbow.
+    fn point(self, distance: f32) -> gpui::Point<Pixels> {
+        if distance >= self.length() {
+            return self.tip;
+        }
+        let distance = distance.max(0.);
+        let elbow = distance - self.vertical();
+        let arc = self.radius * std::f32::consts::FRAC_PI_2;
+        if elbow <= 0. {
+            gpui::point(px(self.x), px(self.root_y + distance))
+        } else if elbow < arc {
+            let angle = elbow / self.radius;
+            gpui::point(
+                px(self.x + self.radius * (1. - angle.cos())),
+                self.tip.y - px(self.radius * (1. - angle.sin())),
+            )
+        } else {
+            gpui::point(px(self.x + self.radius + elbow - arc), self.tip.y)
+        }
+    }
+
+    fn elbow(self, path: &mut gpui::PathBuilder) {
+        let k = self.radius * 0.552_284_8;
+        let y = self.tip.y - px(self.radius);
+        path.move_to(gpui::point(px(self.x), y));
+        path.cubic_bezier_to(
+            gpui::point(px(self.x + self.radius), self.tip.y),
+            gpui::point(px(self.x), y + px(k)),
+            gpui::point(px(self.x + self.radius - k), self.tip.y),
+        );
+        path.line_to(self.tip);
+    }
+
+    fn visible(self, mask: Bounds<Pixels>) -> bool {
+        mask.contains(&self.tip)
+    }
+}
+
+fn tree_stroke(window: &mut Window, path: gpui::PathBuilder, ink: gpui::Hsla) {
+    if let Ok(path) = path.build() {
+        window.paint_path(path, ink);
+    }
+}
+
+fn tree_light(
+    window: &mut Window,
+    branch: TreeBranch,
+    range: std::ops::Range<f32>,
+    head: f32,
+    ink: gpui::Hsla,
+) {
+    let start = (head - TREE_PULSE_LENGTH).max(range.start);
+    let end = head.min(range.end);
+    if end <= start {
+        return;
+    }
+    let core = ink.blend(gpui::white().opacity(0.6));
+    for (width, color) in [
+        (10., ink.opacity(0.20)),
+        (5., ink.opacity(0.50)),
+        (2.5, ink),
+        (1., core),
+    ] {
+        let mut path = gpui::PathBuilder::stroke(px(width));
+        path.move_to(branch.point(start));
+        let steps = ((end - start) / 1.5).ceil() as usize;
+        for step in 1..=steps {
+            path.line_to(branch.point(start + (end - start) * step as f32 / steps as f32));
+        }
+        tree_stroke(window, path, color);
+    }
+}
+
+fn paint_sidebar_tree(
+    branches: &[(TreeBranch, Option<crate::core::cli_agent::AgentStatus>)],
+    base: gpui::Hsla,
+    working: gpui::Hsla,
+    waiting: gpui::Hsla,
+    pulse: &Rc<SidebarTreePulse>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    use crate::core::cli_agent::AgentStatus;
+    let Some((last, _)) = branches.last() else {
+        return;
+    };
+    let mut path = gpui::PathBuilder::stroke(px(1.));
+    path.move_to(gpui::point(px(last.x), px(last.root_y)));
+    path.line_to(last.point(last.vertical()));
+    for (branch, _) in branches {
+        branch.elbow(&mut path);
+    }
+    tree_stroke(window, path, base);
+
+    let phase = (pulse.epoch.elapsed().as_secs_f64() / 1.5).fract() as f32;
+    let breathe = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+    // Paint the union of each status's trunk once; working wins where they overlap.
+    for (status, ink) in [
+        (AgentStatus::Waiting, waiting),
+        (AgentStatus::Working, working),
+    ] {
+        let mut active = branches.iter().filter(|(_, s)| *s == Some(status));
+        let Some((last, _)) = active.next_back() else {
+            continue;
+        };
+        let layers = if status == AgentStatus::Working {
+            [
+                (8., 0.10 + 0.12 * breathe),
+                (4., 0.20 + 0.20 * breathe),
+                (1.5, 0.55 + 0.35 * breathe),
+            ]
+        } else {
+            [(5., 0.06), (2.5, 0.12), (1., 0.65)]
+        };
+        for (width, alpha) in layers {
+            let mut path = gpui::PathBuilder::stroke(px(width));
+            path.move_to(gpui::point(px(last.x), px(last.root_y)));
+            path.line_to(last.point(last.vertical()));
+            for (branch, s) in branches {
+                if *s == Some(status) {
+                    branch.elbow(&mut path);
+                }
+            }
+            tree_stroke(window, path, ink.opacity(alpha));
+        }
+    }
+
+    let mask = window.content_mask().bounds;
+    let visible_working = branches
+        .iter()
+        .any(|(branch, status)| *status == Some(AgentStatus::Working) && branch.visible(mask));
+    if !visible_working || !window.is_window_active() {
+        return;
+    }
+    let Some((longest, _)) = branches
+        .iter()
+        .rev()
+        .find(|(_, s)| *s == Some(AgentStatus::Working))
+    else {
+        return;
+    };
+    let head = phase * (longest.length() + TREE_PULSE_LENGTH);
+    tree_light(window, *longest, 0. ..longest.vertical(), head, working);
+    for (branch, status) in branches {
+        if *status == Some(AgentStatus::Working) {
+            tree_light(
+                window,
+                *branch,
+                branch.vertical()..branch.length(),
+                head,
+                working,
+            );
+            if branch.visible(mask) {
+                for (radius, color) in [
+                    (5. + 2. * breathe, working.opacity(0.12 + 0.14 * breathe)),
+                    (3. + breathe, working.opacity(0.30 + 0.25 * breathe)),
+                    (
+                        1.8 + 0.6 * breathe,
+                        working.blend(gpui::white().opacity(0.45)),
+                    ),
+                ] {
+                    let bounds = Bounds::new(
+                        branch.tip - gpui::point(px(radius), px(radius)),
+                        gpui::size(px(radius * 2.), px(radius * 2.)),
+                    );
+                    window.paint_quad(
+                        gpui::fill(bounds, color).corner_radii(gpui::Corners::all(px(radius))),
+                    );
+                }
+            }
+        }
+    }
+    pulse.request_frame(window, cx);
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn format_relative_age(since_ms: u64, now_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(since_ms) / 1000;
+    if secs < 60 {
+        t(L10nKey::SidebarTimeJustNow).to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
 
 /// Tabular numerals, so a column of diff counts lines up digit for digit.
 fn tabular() -> gpui::FontFeatures {
@@ -82,40 +356,56 @@ fn tabular() -> gpui::FontFeatures {
 mod row_metrics {
     /// `border_r_1` on the sidebar itself.
     pub(super) const BORDER: f32 = 1.;
-    /// `px_1` on the scrolling list that holds the rows.
-    pub(super) const LIST_PAD: f32 = 4.;
-    /// `pl_2` + `pr_2` on the row.
-    pub(super) const ROW_PAD: f32 = 8.;
-    /// The avatar handed to `tab_avatar_plain`.
-    pub(super) const AVATAR: f32 = 16.;
+    /// Horizontal padding on the scrolling list that holds the project cards.
+    pub(super) const LIST_PAD: f32 = 8.;
+    /// Left/right border of each project card.
+    pub(super) const CARD_BORDER: f32 = 1.;
+    /// Horizontal margin of each session row inside the card.
+    pub(super) const ROW_INSET: f32 = 4.;
+    /// `px(6.)` inside the session row.
+    pub(super) const ROW_PAD: f32 = 6.;
+    /// The glyph size inside the circular avatar container.
+    pub(super) const AVATAR: f32 = 15.;
+    /// The circular avatar container diameter.
+    pub(super) const AVATAR_BOX: f32 = 26.;
     /// The tree connector between a group heading and its session rows.
-    pub(super) const TREE: f32 = 42.;
-    pub(super) const TREE_X: f32 = 13.;
-    /// `gap_2p5` between the row's children.
-    pub(super) const GAP: f32 = 10.;
+    pub(super) const TREE: f32 = 16.;
+    pub(super) const TREE_X: f32 = 7.;
+    /// Horizontal gap between row children.
+    pub(super) const GAP: f32 = 8.;
     /// The trailing status mark, when the row has one.
     pub(super) const STATUS: f32 = crate::ui::tab_strip::ROW_STATUS_SLOT;
     /// The ⌘N badge, when one is shown.
     pub(super) const BADGE: f32 = 20.;
     /// The zoom mark, when the tab has a pane zoomed over the others.
     pub(super) const ZOOM: f32 = 16.;
-    /// `gap_1p5`, between a branch and the counts after it.
-    pub(super) const META_GAP: f32 = 6.;
-    /// `px_2` on a group header.
-    pub(super) const HEADER_PAD: f32 = 8. + 8.;
+    /// `gap_1p5`, between metadata items.
+    pub(super) const META_GAP: f32 = 5.;
+    /// Horizontal padding on a group header (`pl(8.)` + `pr(4.)`).
+    pub(super) const HEADER_PAD: f32 = 8. + 4.;
     /// The chevron a header opens with.
     pub(super) const HEADER_ICON: f32 = 12.;
+    /// Width of one header trailing action target.
+    pub(super) const HEADER_ACTION: f32 = crate::ui::tab_strip::MIN_TARGET;
 
     /// What a row can spend on text, before the badge is taken out.
     pub(super) const fn text_budget(width: f32) -> f32 {
-        width - BORDER - 2. * LIST_PAD - 2. * ROW_PAD - TREE - AVATAR - 2. * GAP
+        width
+            - BORDER
+            - 2. * LIST_PAD
+            - 2. * CARD_BORDER
+            - 2. * ROW_INSET
+            - 2. * ROW_PAD
+            - TREE
+            - AVATAR_BOX
+            - 2. * GAP
     }
 
     /// What a group header can spend on its name and the branch beside it.
-    /// The folder, the chevron and the pin come off at the call
-    /// site, which knows whether a pin is drawn. The chevron is always shown.
+    /// The folder, the chevron and trailing action buttons come off at the call
+    /// site.
     pub(super) const fn header_budget(width: f32) -> f32 {
-        width - BORDER - 2. * LIST_PAD - HEADER_PAD
+        width - BORDER - 2. * LIST_PAD - 2. * CARD_BORDER - HEADER_PAD
     }
 }
 
@@ -318,6 +608,14 @@ impl Tty7App {
         let groups = &self.sidebar_groups;
         let sections = sidebar_sections(&keys, groups);
 
+        let project_count = sections.iter().filter(|s| s.name.is_some()).count();
+        let display_projects = if project_count > 0 {
+            project_count
+        } else {
+            sections.len()
+        };
+        let now_ms = now_unix_ms();
+
         let mut list = v_flex()
             .id("tab-sidebar-list")
             // A folder dragged in from Finder is pinned as a group of its own.
@@ -330,24 +628,45 @@ impl Tty7App {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .px_1()
-            .pb(px(20.))
+            .px(px(row_metrics::LIST_PAD))
+            .pt(px(2.))
+            .pb(px(16.))
             .gap(px(GROUP_GAP))
             .child(
                 h_flex()
+                    .flex_shrink_0()
+                    .w_full()
                     .items_center()
-                    .gap_2()
-                    .px_2()
-                    .text_xs()
+                    .justify_between()
+                    .px(px(2.))
+                    .text_size(px(11.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(t_fmt(
-                        L10nKey::SidebarActiveProjects,
-                        &[
-                            ("projects", &sections.len().to_string()),
-                            ("sessions", &self.tabs.len().to_string()),
-                        ],
-                    )))
-                    .child(div().flex_1().h(px(1.)).bg(cx.theme().sidebar_border)),
+                    .font_features(tabular())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(t(L10nKey::SidebarProjectsLabel)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(cx.theme().muted_foreground.opacity(0.14))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground.opacity(0.85))
+                                    .child(display_projects.to_string()),
+                            ),
+                    )
+                    .child(div().child(t_fmt(
+                        L10nKey::SidebarSessionsCount,
+                        &[("n", &self.tabs.len().to_string())],
+                    ))),
             );
 
         // A search outranks a fold. Typing something that matches a row inside
@@ -420,7 +739,7 @@ impl Tty7App {
         // Measure with the same interface scale used to paint the header.
         let header_size = rem * HEADER_REM;
         let header_name_size = rem * HEADER_NAME_REM;
-        let tree_ink = cx.theme().muted_foreground.opacity(0.55);
+        let tree_ink = cx.theme().muted_foreground.opacity(0.32);
         // The git lines and the group header paint with `tabular()` figures,
         // which set a `1` as wide as an `8`; measuring them proportionally
         // came out a few pixels short on counts like `+1565 −124`, and the
@@ -430,13 +749,16 @@ impl Tty7App {
             ..font.clone()
         };
         let header_font = gpui::Font {
-            weight: FontWeight::BOLD,
+            weight: FontWeight::SEMIBOLD,
             ..font.clone()
         };
         // On the rail the diff counts are metadata like the branch beside
         // them, so they take its caption ink; the hover card, which is where
         // someone goes to read them, keeps the resting green and red.
         let rail_fill: gpui::Hsla = gpui::rgb(sf.base).into();
+        let card_bg = rail_fill.blend(cx.theme().foreground.opacity(0.025));
+        let card_header_bg = rail_fill.blend(cx.theme().foreground.opacity(0.05));
+        let card_border = cx.theme().sidebar_border;
         let count_ink = cx.theme().muted_foreground;
         let added_ink = crate::ui::presets::resting_ink(
             cx.theme().success,
@@ -598,7 +920,14 @@ impl Tty7App {
                 true => Vec::new(),
                 false => visible_by_section[group_ix].clone(),
             };
-            let visible_tabs: Vec<usize> = visible.clone();
+            let visible_tabs = visible.clone();
+            let tree_statuses: Vec<_> = visible
+                .iter()
+                .map(|&i| {
+                    let tab = &self.tabs[i];
+                    (!tab.is_asleep()).then(|| tab.agent_status(cx)).flatten()
+                })
+                .collect();
             let row_slots: Rc<RefCell<Vec<Bounds<Pixels>>>> =
                 Rc::new(RefCell::new(vec![Bounds::default(); visible.len()]));
             let row_preview = reorder::preview(
@@ -895,10 +1224,63 @@ impl Tty7App {
                 let success = added_ink;
                 let danger = removed_ink;
 
+                let (agent_model_label, agent_since_ms) = tab.agent_session_meta(cx);
+                let relative_age = agent_since_ms.map(|ms| format_relative_age(ms, now_ms));
                 let row_h = SESSION_ROW_HEIGHT + if git_line.is_some() { 16. } else { 0. };
-                let connector_y = SESSION_ROW_HEADER_Y;
                 let has_group_header = section.name.is_some();
-                let is_last_in_group = slot + 1 == visible_tabs.len();
+                let avatar_el = div()
+                    .debug_selector(move || format!("sidebar-avatar-box-{i}"))
+                    .flex_shrink_0()
+                    .size(px(row_metrics::AVATAR_BOX))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if is_active {
+                        cx.theme().accent.opacity(0.16)
+                    } else {
+                        cx.theme().muted_foreground.opacity(0.10)
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        cx.theme().accent.opacity(0.38)
+                    } else {
+                        cx.theme().sidebar_border.opacity(0.75)
+                    })
+                    .child(if ssh_dot.is_some() {
+                        self.tab_avatar_plain(
+                            ("sidebar-avatar", i),
+                            agent,
+                            agent_status,
+                            ssh_dot,
+                            row_metrics::AVATAR,
+                            cx,
+                        )
+                    } else if let Some(path) = agent.and_then(|agent| agent.colour_icon_path()) {
+                        gpui::img(path)
+                            .flex_shrink_0()
+                            .size(px(row_metrics::AVATAR))
+                            .into_any_element()
+                    } else {
+                        let ink = match agent {
+                            Some(agent)
+                                if !crate::ui::presets::needs_edge(
+                                    agent.accent_rgb(),
+                                    rail_fill,
+                                ) =>
+                            {
+                                gpui::rgb(agent.accent_rgb()).into()
+                            }
+                            Some(_) => cx.theme().foreground,
+                            None => cx.theme().foreground.opacity(0.75),
+                        };
+                        gpui::svg()
+                            .path(agent.map_or("icons/terminal.svg", |agent| agent.icon_path()))
+                            .flex_shrink_0()
+                            .size(px(row_metrics::AVATAR))
+                            .text_color(ink)
+                            .into_any_element()
+                    });
                 let label_region = match rename_input {
                     Some(input) => div()
                         .id(("sidebar-rename", i))
@@ -921,9 +1303,8 @@ impl Tty7App {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .justify_start()
-                        .pt(px(8.))
-                        .gap(px(6.))
+                        .justify_center()
+                        .gap(px(3.))
                         .when_some(info, |col, info| {
                             col.tooltip(move |window, cx| {
                                 // `Tooltip::element` rebuilds its content on
@@ -1010,6 +1391,42 @@ impl Tty7App {
                                 .build(window, cx)
                             })
                         })
+                        .child(
+                            h_flex()
+                                .debug_selector(move || format!("sidebar-session-heading-{i}"))
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_active {
+                                            gpui::rgb(sf.text_selected).into()
+                                        } else {
+                                            cx.theme().foreground
+                                        })
+                                        .child(shown_title),
+                                )
+                                .when_some(relative_age, |line, age| {
+                                    line.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .text_color(muted.opacity(0.8))
+                                            .font_features(tabular())
+                                            .child(age),
+                                    )
+                                }),
+                        )
                         .map(|col| {
                             let status_label = if asleep {
                                 t(L10nKey::TabContextHibernate)
@@ -1017,171 +1434,86 @@ impl Tty7App {
                                 crate::ui::tab_strip::agent_status_label(agent_status)
                                     .unwrap_or_else(|| t(L10nKey::SidebarAgentReady))
                             };
-                            let show_status = agent.is_some() && !(show_badges && badge_pos < 9);
-                            let status_chrome =
-                                row_metrics::STATUS + row_metrics::META_GAP + row_metrics::GAP;
-                            let status_text = elide_end_clusters(
-                                &window.text_system(),
-                                &font,
-                                meta_size,
-                                status_label,
-                                (label_avail * 0.5 - status_chrome).max(0.),
-                            );
-                            let status_w = if show_status {
-                                measure_text(&window.text_system(), &font, meta_size, &status_text)
-                                    + status_chrome
-                            } else {
-                                0.
-                            };
-                            let name = elide_end_clusters(
-                                &window.text_system(),
-                                &title_font_active,
-                                title_size,
-                                agent.map_or("Shell", |agent| agent.display_name()),
-                                (label_avail - status_w).max(0.),
-                            );
-                            col.child(
-                                h_flex()
-                                    .debug_selector(move || format!("sidebar-session-heading-{i}"))
-                                    .w_full()
-                                    .h(px(20.))
-                                    .items_center()
-                                    .gap(px(row_metrics::GAP))
-                                    .child(if ssh_dot.is_some() {
-                                        self.tab_avatar_plain(
-                                            ("sidebar-avatar", i),
-                                            agent,
-                                            agent_status,
-                                            ssh_dot,
-                                            row_metrics::AVATAR,
-                                            cx,
+                            let detail_label = agent_model_label.clone().or_else(|| {
+                                agent.map(|a| a.display_name().to_string())
+                            });
+                            let show_dot = agent.is_some() || asleep;
+                            let mut sub_row = h_flex()
+                                .debug_selector(move || format!("sidebar-session-summary-{i}"))
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(row_metrics::META_GAP))
+                                .text_size(px(meta_size))
+                                .text_color(muted);
+                            if show_dot {
+                                let has_custom_dot = status_dot.is_some();
+                                sub_row = sub_row
+                                    .children(status_dot.take())
+                                    .when(!has_custom_dot, |row| {
+                                        row.child(
+                                            div().flex_shrink_0().size(px(5.)).rounded_full().bg(
+                                                if asleep {
+                                                    muted
+                                                } else {
+                                                    cx.theme().success
+                                                },
+                                            ),
                                         )
-                                    } else if let Some(path) =
-                                        agent.and_then(|agent| agent.colour_icon_path())
-                                    {
-                                        gpui::img(path)
-                                            .flex_shrink_0()
-                                            .size(px(row_metrics::AVATAR))
-                                            .into_any_element()
-                                    } else {
-                                        let ink = match agent {
-                                            Some(agent)
-                                                if !crate::ui::presets::needs_edge(
-                                                    agent.accent_rgb(),
-                                                    rail_fill,
-                                                ) =>
-                                            {
-                                                gpui::rgb(agent.accent_rgb()).into()
-                                            }
-                                            Some(_) => cx.theme().foreground,
-                                            None => cx.theme().accent,
-                                        };
-                                        gpui::svg()
-                                            .path(agent.map_or("icons/terminal.svg", |agent| {
-                                                agent.icon_path()
-                                            }))
-                                            .flex_shrink_0()
-                                            .size(px(row_metrics::AVATAR))
-                                            .text_color(ink)
-                                            .into_any_element()
                                     })
                                     .child(
                                         div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(name),
-                                    )
-                                    .when(show_status, |line| {
-                                        line.child(
-                                            h_flex()
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .gap(px(row_metrics::META_GAP))
-                                                .children(status_dot.take())
-                                                .when(
-                                                    agent_status
-                                                        .and_then(|s| s.dot_rgb())
-                                                        .is_none(),
-                                                    |status| {
-                                                        status.child(
-                                                            div().size(px(5.)).rounded_full().bg(
-                                                                if asleep {
-                                                                    muted
-                                                                } else {
-                                                                    cx.theme().success
-                                                                },
-                                                            ),
-                                                        )
-                                                    },
-                                                )
-                                                .text_size(px(meta_size))
-                                                .text_color(muted)
-                                                .child(status_text),
-                                        )
-                                    }),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap(px(row_metrics::GAP))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .flex_shrink_0()
-                                        .w(px(row_metrics::AVATAR))
-                                        .h(px(18.))
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(if has_group_header { -16. } else { 7. }))
-                                                .top(px(-16.))
-                                                .w(px(1.))
-                                                .h(px(25.))
-                                                .bg(tree_ink),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(if has_group_header { -16. } else { 7. }))
-                                                .top(px(9.))
-                                                .w(px(if has_group_header { 34. } else { 9. }))
-                                                .h(px(1.))
-                                                .bg(tree_ink),
-                                        ),
-                                )
-                                .child(
+                                            .flex_shrink_0()
+                                            .text_color(
+                                                if agent_status
+                                                    == Some(
+                                                        crate::core::cli_agent::AgentStatus::Working,
+                                                    )
+                                                {
+                                                    cx.theme().accent
+                                                } else {
+                                                    muted
+                                                },
+                                            )
+                                            .child(status_label),
+                                    );
+                            }
+                            if let Some(detail) = detail_label {
+                                if show_dot {
+                                    sub_row = sub_row.child(
+                                        div().flex_shrink_0().text_color(muted.opacity(0.6)).child("·"),
+                                    );
+                                }
+                                sub_row = sub_row.child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(header_size))
-                                        .text_color(muted)
-                                        .debug_selector(move || {
-                                            format!("sidebar-session-summary-{i}")
-                                        })
-                                        .child(shown_title),
-                                )
-                                // The path is elided to the room the title
-                                // left, so it may not shrink again here — a
-                                // second cut would come out of its tail, the
-                                // half that says which directory this is.
-                                .when_some(cwd_shown.map(|(cwd, _)| cwd), |line, cwd| {
-                                    line.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(cwd),
-                                    )
-                                }),
-                        )
-                        .when_some(git_line, |col, line| {
-                            col.child(line.pl(px(row_metrics::AVATAR + row_metrics::GAP)))
+                                        .text_color(muted.opacity(0.85))
+                                        .child(detail),
+                                );
+                            } else if let Some((cwd, _)) = cwd_shown.clone() {
+                                sub_row = sub_row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(muted.opacity(0.85))
+                                        .child(cwd),
+                                );
+                            } else if !show_dot {
+                                sub_row = sub_row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(muted.opacity(0.75))
+                                        .child("Shell"),
+                                );
+                            }
+                            col.child(sub_row)
                         })
+                        .when_some(git_line, |col, line| col.child(line))
                         .into_any_element(),
                 };
 
@@ -1222,30 +1554,29 @@ impl Tty7App {
                     .items_center()
                     .justify_between()
                     .gap(px(row_metrics::GAP))
-                    .px_2()
+                    .px(px(row_metrics::ROW_PAD))
                     .rounded(crate::ui::rounding::ROW_RADIUS)
+                    .border_1()
                     .when(is_active, |s| {
                         let selected: gpui::Hsla = gpui::rgb(sf.selected).into();
-                        s.bg(linear_gradient(
-                            90.,
-                            linear_color_stop(selected.blend(cx.theme().accent.opacity(0.10)), 0.),
-                            linear_color_stop(selected, 1.),
-                        ))
-                        .text_color(gpui::rgb(sf.text_selected))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(2.))
-                                .rounded_full()
-                                .bg(cx.theme().accent),
-                        )
+                        s.border_color(cx.theme().accent.opacity(0.45))
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(
+                                    selected.blend(cx.theme().accent.opacity(0.14)),
+                                    0.,
+                                ),
+                                linear_color_stop(
+                                    selected.blend(cx.theme().accent.opacity(0.05)),
+                                    1.,
+                                ),
+                            ))
+                            .text_color(gpui::rgb(sf.text_selected))
                     })
                     .when(!is_active, |s| {
-                        s.text_color(gpui::rgb(sf.text_resting))
-                            .hover(|s| s.bg(gpui::rgb(sf.hover)))
+                        s.border_color(gpui::transparent_black())
+                            .text_color(gpui::rgb(sf.text_resting))
+                            .hover(|s| s.bg(gpui::rgb(sf.hover).opacity(0.7)))
                     })
                     // Faded as well as marked, the way the strip's chip is: the
                     // tabs holding nothing should be the quiet ones in the column.
@@ -1316,35 +1647,10 @@ impl Tty7App {
                         }),
                     )
                     .when(has_group_header, |row| {
-                        row.child(
-                            div()
-                                .relative()
-                                .flex_shrink_0()
-                                .w(px(row_metrics::TREE))
-                                .h(px(row_h))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(row_metrics::TREE_X))
-                                        .top(px(-ROW_GAP))
-                                        .w(px(1.))
-                                        .when(is_last_in_group, |line| {
-                                            line.bottom(px(row_h - connector_y))
-                                        })
-                                        .when(!is_last_in_group, |line| line.bottom_0())
-                                        .bg(tree_ink),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(row_metrics::TREE_X))
-                                        .top(px(connector_y - 0.5))
-                                        .w(px(row_metrics::TREE - row_metrics::TREE_X + 2.))
-                                        .h(px(1.))
-                                        .bg(tree_ink),
-                                ),
-                        )
+                        // Drawing lives on the group canvas; keep the same text budget.
+                        row.child(div().flex_shrink_0().w(px(row_metrics::TREE)))
                     })
+                    .child(avatar_el)
                     // Leading, like the chip's: the trailing end of a row is
                     // the badge's, and the close button fades in over it.
                     .when(zoomed, |row| {
@@ -1503,27 +1809,31 @@ impl Tty7App {
                 .as_ref()
                 .filter(|r| Some(r.group) == pinned_id)
                 .map(|r| r.input.clone());
+            let is_card = section.name.is_some();
+            let first_tab_in_group = visible_by_section[group_ix].first().copied();
+            let group_git_click = first_tab_in_group
+                .and_then(|ix| git_click(&self.tabs[ix], window, cx).map(|(h, c)| (ix, h, c)));
+            let show_files_row = is_card && !folded && shared_git.is_some();
             let header = section.name.clone().map(|name| {
-                // The header packs a heading and the branch its whole group
-                // shares onto one line, and the branch is the unbounded
-                // half of it: beside `fix/rpc-proxy-and-error-classification`,
-                // `DELTA-NEUTRAL-BOT` came out as `DEL…`. Flex splits an
-                // overflow between the two in proportion to how much room each
-                // asked for, which is backwards here — the name is what the
-                // group *is*, the branch only what it happens to be sitting
-                // on. So both are measured against the header's real chrome:
-                // the branch gets what it needs up to half the line, the name
-                // keeps the rest, and each is elided into its share the way a
-                // row already elides its own.
                 let ts = window.text_system();
-                let mut avail = row_metrics::header_budget(width)
+                let show_add = group_key
+                    .as_ref()
+                    .is_some_and(|k| !matches!(k, GroupKey::Auto(AutoKey::SshHost(_))));
+                let show_pin_btn = pinned || auto_key_here.is_some();
+                let action_count = usize::from(show_add) + usize::from(show_pin_btn);
+                let actions_w = if action_count > 0 {
+                    action_count as f32 * row_metrics::HEADER_ACTION
+                        + (action_count.saturating_sub(1)) as f32 * 2.
+                        + row_metrics::GAP
+                } else {
+                    0.
+                };
+                let avail = (row_metrics::header_budget(width)
                     - row_metrics::AVATAR
                     - row_metrics::HEADER_ICON
-                    - 2. * row_metrics::GAP;
-                if pinned {
-                    avail -= PIN_MARK_SIZE + row_metrics::GAP;
-                }
-                let avail = avail.max(HEADER_NAME_FLOOR);
+                    - 2. * row_metrics::GAP
+                    - actions_w)
+                    .max(HEADER_NAME_FLOOR);
                 let branch_gap = measure_text(&ts, &meta_font, header_size, "  ");
                 let git_want = shared_git.as_ref().map(|shared| {
                     branch_gap
@@ -1535,22 +1845,167 @@ impl Tty7App {
                 let name_w = measure_text(&ts, &header_font, header_name_size, &label);
                 let hover_group = SharedString::from(format!("sidebar-group-{group_ix}"));
                 let header_fill = if pinned {
-                    gpui::rgb(sf.hover).into()
+                    card_header_bg.blend(cx.theme().accent.opacity(0.05))
                 } else {
-                    rail_fill
+                    card_header_bg
                 };
+                let trailing_actions = h_flex()
+                    .ml_auto()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(2.))
+                    .when(show_add, |bar| {
+                        let key = group_key.clone().expect("show_add requires group key");
+                        bar.child(
+                            div()
+                                .id(("sidebar-group-add", group_ix))
+                                .when(cfg!(test), |b| {
+                                    b.debug_selector(move || {
+                                        format!("sidebar-group-add-{group_ix}")
+                                    })
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(row_metrics::HEADER_ACTION))
+                                .cursor_pointer()
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(t(
+                                        L10nKey::SidebarGroupNewTab,
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.new_tab_in_group(key.clone(), window, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(20.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(cx.theme().muted_foreground.opacity(0.10))
+                                        .border_1()
+                                        .border_color(card_border.opacity(0.75))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .hover(|s| {
+                                            s.bg(cx.theme().muted_foreground.opacity(0.18))
+                                                .text_color(cx.theme().foreground)
+                                        })
+                                        .child(Icon::empty().path("icons/plus.svg").size(px(11.))),
+                                ),
+                        )
+                    })
+                    .when(pinned, |bar| {
+                        let tip = if pinned_folder.is_some() {
+                            L10nKey::SidebarPinnedFolderMark
+                        } else {
+                            L10nKey::SidebarPinnedGroupMark
+                        };
+                        bar.child(
+                            div()
+                                .id(("sidebar-group-pin-mark", group_ix))
+                                .debug_selector(|| "sidebar-group-pin-mark".into())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(row_metrics::HEADER_ACTION))
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(t(tip)).build(window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .size(px(20.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(cx.theme().accent.opacity(0.18))
+                                        .border_1()
+                                        .border_color(cx.theme().accent.opacity(0.4))
+                                        .text_color(cx.theme().accent)
+                                        .child(
+                                            Icon::empty().path(PIN_MARK).size(px(PIN_MARK_SIZE)),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(!pinned, |bar| {
+                        bar.when_some(auto_key_here.clone(), |bar, auto| {
+                            bar.child(
+                                div()
+                                    .id(("sidebar-group-pin", group_ix))
+                                    .when(cfg!(test), |b| {
+                                        b.debug_selector(move || {
+                                            format!("sidebar-group-pin-{group_ix}")
+                                        })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(row_metrics::HEADER_ACTION))
+                                    .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(t(
+                                            L10nKey::SidebarPinGroup,
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |this, _: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.pin_auto_group(auto.clone(), cx);
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(20.))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(cx.theme().muted_foreground.opacity(0.10))
+                                            .border_1()
+                                            .border_color(card_border.opacity(0.75))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .hover(|s| {
+                                                s.bg(cx.theme().accent.opacity(0.16))
+                                                    .border_color(cx.theme().accent.opacity(0.35))
+                                                    .text_color(cx.theme().accent)
+                                            })
+                                            .child(
+                                                Icon::empty()
+                                                    .path(PIN_MARK)
+                                                    .size(px(PIN_MARK_SIZE)),
+                                            ),
+                                    ),
+                            )
+                        })
+                    });
                 let bar = h_flex()
                     .id(("sidebar-group", group_ix))
                     .group(hover_group.clone())
                     .relative()
                     .w_full()
                     .items_center()
-                    .gap(px(row_metrics::GAP))
-                    .px_2()
+                    .gap(px(6.))
+                    .pl(px(8.))
+                    .pr(px(4.))
                     .h(px(HEADER_HEIGHT))
                     .flex_shrink_0()
-                    .rounded(crate::ui::rounding::ROW_RADIUS)
                     .bg(header_fill)
+                    .when(
+                        !folded && (row_count > 0 || pinned || show_files_row),
+                        |bar| bar.border_b_1().border_color(card_border.opacity(0.75)),
+                    )
                     .text_size(px(header_size))
                     .text_color(cx.theme().muted_foreground)
                     .font_features(tabular())
@@ -1611,20 +2066,10 @@ impl Tty7App {
                             .id(("sidebar-group-rename", group_ix))
                             .flex_1()
                             .min_w_0()
-                            // The header folds the group on click, so a click
-                            // landing in the field would shut the very group
-                            // whose name is being typed — and take the focus
-                            // with it.
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            // No inset of its own: the label it replaces starts
-                            // flush, and the field's 12px padding jumped the name
-                            // sideways the moment rename began.
                             .child(Input::new(&input).appearance(false).px_0())
                             .into_any_element(),
-                        // Elided above, so the truncation here is only the
-                        // backstop for a face that measures wider than it
-                        // paints; the name no longer gives room to the branch.
                         None => div()
                             .id(("sidebar-group-name", group_ix))
                             .debug_selector(move || format!("sidebar-group-name-{group_ix}"))
@@ -1632,11 +2077,9 @@ impl Tty7App {
                             .min_w_0()
                             .truncate()
                             .text_size(px(header_name_size))
-                            .text_color(cx.theme().success)
-                            .font_weight(FontWeight::BOLD)
+                            .text_color(cx.theme().foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(label)
-                            // A folder group may have been renamed to anything;
-                            // the folder it keeps is what the name stands for.
                             .when_some(pinned_folder.clone(), |name, folder| {
                                 name.tooltip(move |window, cx| {
                                     gpui_component::tooltip::Tooltip::new(folder.clone())
@@ -1645,9 +2088,8 @@ impl Tty7App {
                             })
                             .into_any_element(),
                     })
-                    .when_some(shared_git, |bar, shared| {
+                    .when_some(shared_git.as_ref(), |bar, shared| {
                         let branch_avail = (avail - name_w - branch_gap - BRANCH_CHROME).max(0.);
-                        // Cut from the end, like a row's.
                         let branch = elide_end_clusters(
                             &ts,
                             &meta_font,
@@ -1655,76 +2097,34 @@ impl Tty7App {
                             &shared.status.branch,
                             branch_avail,
                         );
+                        let branch_ink = crate::ui::presets::resting_ink(
+                            cx.theme().danger,
+                            cx.theme().foreground,
+                            header_fill,
+                        );
                         let line = h_flex()
                             .id(("sidebar-group-git", group_ix))
                             .flex_shrink(1.)
                             .min_w_0()
                             .items_center()
-                            // Replace the header's default gap with two spaces.
-                            .ml(px(branch_gap - row_metrics::GAP))
                             .px(px(5.))
-                            .rounded(px(6.))
-                            .bg(cx.theme().danger.opacity(0.12))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(branch_ink.opacity(0.14))
                             .gap(px(3.))
-                            .text_color(cx.theme().danger)
+                            .text_size(px(10.5))
+                            .text_color(branch_ink)
                             .child(
                                 gpui::svg()
                                     .path("icons/git-branch.svg")
                                     .flex_shrink_0()
-                                    .size(px(10.))
-                                    .text_color(cx.theme().danger),
+                                    .size(px(9.5))
+                                    .text_color(branch_ink),
                             )
                             .child(div().min_w_0().truncate().child(branch));
                         bar.child(line)
                     })
-                    // A kept group's mark stays at the trailing edge. Clicking
-                    // it still folds the group; unpinning lives in its menu.
-                    .when(pinned, |header| {
-                        let tip = if pinned_folder.is_some() {
-                            L10nKey::SidebarPinnedFolderMark
-                        } else {
-                            L10nKey::SidebarPinnedGroupMark
-                        };
-                        header.child(
-                            div()
-                                .id(("sidebar-group-pin-mark", group_ix))
-                                .debug_selector(|| "sidebar-group-pin-mark".into())
-                                .ml_auto()
-                                .flex_shrink_0()
-                                .child(Icon::empty().path(PIN_MARK).size(px(PIN_MARK_SIZE)))
-                                .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(t(tip)).build(window, cx)
-                                }),
-                        )
-                    })
-                    .when(!folded && row_count > 0, |header| {
-                        header.child(
-                            div()
-                                .absolute()
-                                .left(px(row_metrics::ROW_PAD + row_metrics::TREE_X))
-                                .top(px(HEADER_HEIGHT / 2.))
-                                .bottom(px(-ROW_GAP))
-                                .w(px(1.))
-                                .bg(tree_ink),
-                        )
-                    })
-                    .children(self.header_actions(
-                        group_ix,
-                        group_key.clone(),
-                        hover_group,
-                        header_fill,
-                        cx,
-                    ));
-                // Renaming is offered on a menu rather than a double click:
-                // the first click of a double would fold the group, so the
-                // name would be edited on a box that just shut. An auto group
-                // offers no rename — it is named after its repo or host, and a
-                // rename there could only lie about where its tabs are; pin it
-                // first, and it is the user's to name.
-                //
-                // Attached last and erased to `AnyElement`, because the menu
-                // wrapper changes the element's type and the arms have to
-                // agree.
+                    .child(trailing_actions);
                 let app = cx.entity().downgrade();
                 match (pinned_id, auto_key_here.clone()) {
                     (Some(id), _) => {
@@ -1751,6 +2151,82 @@ impl Tty7App {
                 }
             });
 
+            let files_row = show_files_row.then(|| {
+                let status = &shared_git.as_ref().expect("checked").status;
+                let has_diff = status.added > 0 || status.removed > 0;
+                let label = if has_diff { "Files & Diff" } else { "Files" };
+                let tree_left =
+                    row_metrics::ROW_INSET + 1. + row_metrics::ROW_PAD + row_metrics::TREE_X + 0.5;
+                h_flex()
+                    .id(("sidebar-group-files", group_ix))
+                    .relative()
+                    .flex_shrink_0()
+                    .w_full()
+                    .h(px(FILES_ROW_HEIGHT))
+                    .items_center()
+                    .justify_between()
+                    .pl(px(tree_left + 12.))
+                    .pr(px(10.))
+                    .border_b_1()
+                    .border_color(card_border.opacity(0.45))
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .font_features(tabular())
+                    .when_some(group_git_click.clone(), |row, (ix, host, cwd)| {
+                        row.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(gpui::rgb(sf.hover).opacity(0.55))
+                                    .text_color(cx.theme().foreground)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.activate(ix, window, cx);
+                                    this.toggle_diff_overlay(host, cwd.clone(), window, cx);
+                                }),
+                            )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(tree_left - 2.5))
+                            .top(px((FILES_ROW_HEIGHT - 5.) / 2.))
+                            .size(px(5.))
+                            .rounded_full()
+                            .bg(if has_diff {
+                                cx.theme().accent.opacity(0.8)
+                            } else {
+                                cx.theme().muted_foreground.opacity(0.55)
+                            }),
+                    )
+                    .child(div().truncate().child(label))
+                    .when(has_diff, |row| {
+                        row.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(status.added > 0, |c| {
+                                    c.child(
+                                        div()
+                                            .text_color(added_ink)
+                                            .child(format!("+{}", status.added)),
+                                    )
+                                })
+                                .when(status.removed > 0, |c| {
+                                    c.child(
+                                        div()
+                                            .text_color(removed_ink)
+                                            .child(format!("−{}", status.removed)),
+                                    )
+                                }),
+                        )
+                    })
+            });
+
             // A tab in the air makes the difference between the two kinds of
             // group visible: the ones that can take it stay lit, the ones
             // that cannot fade back. Until a drag is under way they look
@@ -1775,9 +2251,9 @@ impl Tty7App {
                         .items_center()
                         .gap_2()
                         .pl_2()
-                        .rounded(crate::ui::rounding::CARD_RADIUS)
+                        .rounded(crate::ui::rounding::ROW_RADIUS)
                         .cursor_pointer()
-                        .text_sm()
+                        .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .hover(|s| {
                             s.bg(gpui::rgb(sf.hover))
@@ -1797,20 +2273,40 @@ impl Tty7App {
                             this.new_tab_in_group(GroupKey::Pinned(id), window, cx)
                         }))
                 });
+            let rows_body = (!rows.is_empty() || empty_row.is_some()).then(|| {
+                v_flex()
+                    .flex_shrink_0()
+                    .w_full()
+                    .gap(px(ROW_GAP))
+                    .when(is_card, |b| b.px(px(row_metrics::ROW_INSET)).py(px(4.)))
+                    .children(rows)
+                    .children(empty_row)
+            });
             let block = v_flex()
+                .relative()
+                .flex_shrink_0()
                 .w_full()
-                .gap(px(ROW_GAP))
+                .when(is_card, |b| {
+                    b.rounded(crate::ui::rounding::CARD_RADIUS)
+                        .border_1()
+                        .border_color(card_border)
+                        .bg(card_bg)
+                        .overflow_hidden()
+                })
                 .when(preview.is_some_and(|p| Some(p.from) == slot), |b| {
                     b.opacity(0.75)
                 })
                 .when(lifting_row && !takes_drops, |b| b.opacity(0.4))
                 .when(
                     pinned_id.is_some_and(|id| over_group == Some(reorder::Regroup::Into(id))),
-                    |b| b.rounded_md().bg(cx.theme().drag_border.opacity(0.15)),
+                    |b| {
+                        b.rounded(crate::ui::rounding::CARD_RADIUS)
+                            .bg(cx.theme().drag_border.opacity(0.15))
+                    },
                 )
                 .children(header)
-                .children(rows)
-                .children(empty_row)
+                .children(files_row)
+                .children(rows_body)
                 .child(
                     canvas(
                         {
@@ -1833,7 +2329,39 @@ impl Tty7App {
                                 }
                             }
                         },
-                        |_, _, _, _| {},
+                        {
+                            let slots = row_slots.clone();
+                            let pulse = self.sidebar_tree_pulse.clone();
+                            let working = cx.theme().accent;
+                            let waiting = cx.theme().warning;
+                            let has_header = section.name.is_some();
+                            move |bounds, _, window, cx| {
+                                if !has_header || folded {
+                                    return;
+                                }
+                                let root_y = bounds.top().as_f32()
+                                    + HEADER_HEIGHT
+                                    + if show_files_row {
+                                        FILES_ROW_HEIGHT / 2. + 2.5
+                                    } else {
+                                        0.
+                                    };
+                                let scale = window.scale_factor();
+                                let mut branches: Vec<_> = slots
+                                    .borrow()
+                                    .iter()
+                                    .zip(tree_statuses)
+                                    .filter(|(row, _)| row.size.height > px(0.))
+                                    .map(|(row, status)| {
+                                        (TreeBranch::for_row(*row, root_y, scale), status)
+                                    })
+                                    .collect();
+                                branches.sort_by(|a, b| a.0.tip.y.partial_cmp(&b.0.tip.y).unwrap());
+                                paint_sidebar_tree(
+                                    &branches, tree_ink, working, waiting, &pulse, window, cx,
+                                );
+                            }
+                        },
                     )
                     .absolute()
                     .inset_0(),
@@ -1962,26 +2490,103 @@ impl Tty7App {
                         .on_click(cx.listener(|this, _, _window, cx| this.toggle_left_panel(cx))),
                     ),
             );
+        let brand_glow = cx.theme().accent;
+        let brand_track = cx.theme().muted_foreground.blend(brand_glow.opacity(0.22));
+        let brand_arc = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _cx| {
+                if bounds.size.width <= px(24.) {
+                    return;
+                }
+                let left = bounds.left() + px(8.);
+                let right = bounds.right() - px(8.);
+                let base_y = bounds.bottom() - px(6.);
+                let rise = px(11.);
+                let orbit = |t: f32, offset: f32| {
+                    gpui::point(
+                        left + (right - left) * t,
+                        base_y - rise * (4. * t * (1. - t)) + px(offset),
+                    )
+                };
+                // Two exact halves let the track fade at both ends using GPUI's
+                // two-stop gradients, without a string of visibly joined segments.
+                for (offset, width, alpha) in [
+                    (5., 0.6, 0.08),
+                    (3., 0.7, 0.14),
+                    (0., 3.5, 0.08),
+                    (0., 0.85, 0.48),
+                ] {
+                    for (start, end, from, to) in [(0., 0.5, 0., alpha), (0.5, 1., alpha, 0.)] {
+                        let a = orbit(start, offset);
+                        let b = orbit(end, offset);
+                        let mut path = gpui::PathBuilder::stroke(px(width));
+                        path.move_to(a);
+                        path.curve_to(b, gpui::point((a.x + b.x) / 2., base_y - rise + px(offset)));
+                        if let Ok(path) = path.build() {
+                            window.paint_path(
+                                path,
+                                linear_gradient(
+                                    90.,
+                                    linear_color_stop(brand_track.opacity(from), 0.),
+                                    linear_color_stop(brand_track.opacity(to), 1.),
+                                ),
+                            );
+                        }
+                    }
+                }
+                let mut dot = |at, radius: f32, ink| {
+                    window.paint_quad(
+                        gpui::fill(
+                            Bounds::new(
+                                at - gpui::point(px(radius), px(radius)),
+                                gpui::size(px(radius * 2.), px(radius * 2.)),
+                            ),
+                            ink,
+                        )
+                        .corner_radii(gpui::Corners::all(px(radius))),
+                    );
+                };
+                for n in 1..20 {
+                    let t = n as f32 / 20.;
+                    let fade = 4. * t * (1. - t);
+                    dot(
+                        orbit(t, 0.),
+                        if n % 3 == 0 { 0.95 } else { 0.65 },
+                        brand_track.opacity(0.45 * fade),
+                    );
+                }
+                for t in [0.21, 0.27] {
+                    let at = orbit(t, 0.);
+                    for (radius, alpha) in [(6., 0.04), (4.4, 0.08), (2.7, 0.22), (1.6, 0.90)] {
+                        dot(at, radius, brand_glow.opacity(alpha));
+                    }
+                    dot(at, 0.7, brand_glow.blend(gpui::white().opacity(0.75)));
+                }
+            },
+        )
+        .w_full()
+        .h(px(22.));
         let brand = v_flex()
             .flex_shrink_0()
-            .h(px(100.))
+            .pt(px(6.))
+            .pb(px(4.))
             .items_center()
             .justify_center()
-            .gap(px(4.))
+            .gap(px(2.))
             .px(px(RAIL_INSET))
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(
                         gpui::svg()
                             .path("icons/terminal.svg")
-                            .size(px(32.))
+                            .size(px(22.))
                             .text_color(cx.theme().accent),
                     )
                     .child(
                         div()
-                            .text_size(px(32.))
+                            .text_size(px(22.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(cx.theme().foreground)
                             .child("xview"),
@@ -1990,19 +2595,45 @@ impl Tty7App {
             .child(
                 div()
                     .truncate()
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
+                    .text_size(px(10.5))
+                    .text_color(cx.theme().muted_foreground.opacity(0.85))
                     .child(t(L10nKey::SidebarProductTagline)),
-            );
+            )
+            .child(brand_arc);
+        let running_count = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.agent_status(cx) == Some(crate::core::cli_agent::AgentStatus::Working)
+            })
+            .count();
         let workspace_footer = h_flex()
             .w(px(width - 1.))
             .flex_shrink_0()
-            .h(px(46.))
+            .h(px(38.))
             .items_center()
-            .px(px(RAIL_INSET - 7.))
+            .justify_between()
+            .gap(px(6.))
+            .px(px(RAIL_INSET))
             .border_t_1()
             .border_color(cx.theme().sidebar_border)
-            .child(self.workspace_head(cx));
+            .child(div().flex_1().min_w_0().child(self.workspace_head(cx)))
+            .when(running_count > 0, |footer| {
+                footer.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .font_features(tabular())
+                        .child(div().size(px(5.5)).rounded_full().bg(cx.theme().success))
+                        .child(t_fmt(
+                            L10nKey::SidebarRunningCount,
+                            &[("n", &running_count.to_string())],
+                        )),
+                )
+            });
 
         let container: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
         // Read while there is still a `cx` to read it from: the drag handler
@@ -2198,106 +2829,6 @@ impl Tty7App {
             )
             .child(body)
             .into_any_element()
-    }
-
-    /// The buttons a header shows on hover, laid over its right end: pin for
-    /// an auto group, and "+" to open a tab in the group. `None` for
-    /// Ungrouped, which has neither.
-    ///
-    /// Laid over the branch rather than beside it, the way a row's close
-    /// button covers its badge, so a header does not give up width it would
-    /// only use while the pointer is on it. Acted on at the press, as a row's
-    /// diff counts are: the header folds on click and picks itself up on a
-    /// drag, and swallowing the press is what keeps both from happening too.
-    fn header_actions(
-        &self,
-        group_ix: usize,
-        key: Option<GroupKey>,
-        hover: SharedString,
-        // The rail's own fill, so the buttons cover what they sit over
-        // without a patch of another grey around them.
-        backing: gpui::Hsla,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let key = key?;
-        let mut fade = backing;
-        fade.a = 0.;
-        let muted = cx.theme().muted_foreground;
-        // The glyph stays the 12px it was; only the box around it grows to
-        // the 24px floor, so the pair looks the same and stops being a 16px
-        // target sitting in a 22px line.
-        let button = |id: &'static str, glyph: Icon, tip: L10nKey| {
-            crate::ui::tab_strip::hit_target(
-                Button::new((id, group_ix))
-                    .icon(glyph)
-                    .ghost()
-                    .xsmall()
-                    .text_color(muted)
-                    .tooltip(t(tip)),
-            )
-            .when(cfg!(test), |b| {
-                b.debug_selector(move || format!("{id}-{group_ix}"))
-            })
-        };
-        let mut buttons = h_flex().items_center().bg(backing);
-        if let Some(auto) = key.auto().cloned() {
-            buttons = buttons.child(
-                button(
-                    "sidebar-group-pin",
-                    // The mark the group will carry once kept, the size of
-                    // the icon beside it so the two buttons line up.
-                    Icon::empty().path(PIN_MARK),
-                    L10nKey::SidebarPinGroup,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        cx.stop_propagation();
-                        this.pin_auto_group(auto.clone(), cx);
-                    }),
-                ),
-            );
-        }
-        if !matches!(key, GroupKey::Auto(AutoKey::SshHost(_))) {
-            buttons = buttons.child(
-                button(
-                    "sidebar-group-add",
-                    Icon::empty().path("icons/plus.svg"),
-                    L10nKey::SidebarGroupNewTab,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.new_tab_in_group(key.clone(), window, cx);
-                    }),
-                ),
-            );
-        }
-        Some(
-            h_flex()
-                .absolute()
-                .right(px(4.))
-                // Centred on the heading's line. The targets are a pixel
-                // taller than `HEADER_HEIGHT` on each side; laid over the
-                // header, they spill into the gap around it rather than
-                // making the row itself any taller.
-                .top(px((HEADER_HEIGHT - crate::ui::tab_strip::MIN_TARGET) / 2.))
-                // Faded, not hidden: an invisible element takes no clicks and
-                // drops out of the accessibility tree, and a row's close
-                // button is hidden the same way.
-                .opacity(0.)
-                .group_hover(hover, |s| s.opacity(1.))
-                .child(div().w(px(10.)).h(px(crate::ui::tab_strip::MIN_TARGET)).bg(
-                    linear_gradient(
-                        90.,
-                        linear_color_stop(fade, 0.),
-                        linear_color_stop(backing, 1.),
-                    ),
-                ))
-                .child(buttons)
-                .into_any_element(),
-        )
     }
 
     /// What the sidebar row hid: the full title, the full branch and diff
@@ -3430,6 +3961,130 @@ mod fold_tests {
     /// being dropped into a group that is shut.
     fn drawn(app: &Tty7App, i: usize) -> bool {
         app.sidebar_slots.borrow()[i].size.height > px(0.)
+    }
+
+    #[gpui::test]
+    fn tree_pulse_only_rearms_for_visible_work_in_an_active_window(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::AgentStatus;
+        let (_app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let pulse = Rc::new(SidebarTreePulse::default());
+        let draw = |vcx: &mut gpui::VisualTestContext, status, tip_y| {
+            let pulse = pulse.clone();
+            vcx.draw(
+                gpui::point(px(0.), px(0.)),
+                gpui::size(px(100.), px(100.)),
+                |_, _| {
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            let branch = TreeBranch::new(10., 10., gpui::point(px(30.), px(tip_y)));
+                            window.with_content_mask(
+                                Some(gpui::ContentMask { bounds }),
+                                |window| {
+                                    paint_sidebar_tree(
+                                        &[(branch, status)],
+                                        gpui::rgb(0x555555).into(),
+                                        gpui::rgb(0x55ccdd).into(),
+                                        gpui::rgb(0xddaa55).into(),
+                                        &pulse,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            );
+                        },
+                    )
+                    .w(px(100.))
+                    .h(px(100.))
+                },
+            );
+        };
+        for status in [
+            None,
+            Some(AgentStatus::Idle),
+            Some(AgentStatus::Done),
+            Some(AgentStatus::Waiting),
+        ] {
+            draw(&mut vcx, status, 50.);
+            assert!(
+                !pulse.pending.get(),
+                "static states must not request animation frames"
+            );
+        }
+        draw(&mut vcx, Some(AgentStatus::Working), 150.);
+        assert!(
+            !pulse.pending.get(),
+            "an offscreen working row must not animate"
+        );
+        draw(&mut vcx, Some(AgentStatus::Working), 50.);
+        assert!(pulse.pending.get(), "visible work schedules a frame");
+        draw(&mut vcx, Some(AgentStatus::Working), 50.);
+        vcx.run_until_parked();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(43));
+        vcx.run_until_parked();
+        assert!(
+            !pulse.pending.get(),
+            "the timer is one-shot, not a background loop"
+        );
+        draw(&mut vcx, Some(AgentStatus::Done), 50.);
+        assert!(!pulse.pending.get(), "completion stops renewal");
+        vcx.deactivate_window();
+        draw(&mut vcx, Some(AgentStatus::Working), 50.);
+        assert!(!pulse.pending.get(), "an inactive window stays still");
+    }
+
+    #[gpui::test]
+    fn tree_tips_meet_avatar_centers_in_short_and_tall_rows(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        app.update(&mut vcx, |app, cx| {
+            let kept = label(app, "mixed-rows", cx);
+            for i in 0..3 {
+                app.set_tab_group(i, Some(kept), cx);
+            }
+            plant_repo(app, 0, "/w/alpha", "/w/alpha", cx);
+            plant_repo(app, 2, "/w/beta", "/w/beta", cx);
+            cx.update_global::<GitStatusCache, _>(|cache, _| {
+                cache.finish_probe(
+                    crate::ui::host_ops::HostId::LOCAL,
+                    Path::new("/w/beta"),
+                    Some(crate::terminal::git_status::RepoSnapshot {
+                        root: PathBuf::from("/w/beta"),
+                        home: PathBuf::from("/w/beta"),
+                        branch: "feature".into(),
+                        counts: Some((0, 0)),
+                    }),
+                );
+            });
+            cx.notify();
+        });
+        for width in [MIN_SIDEBAR_WIDTH, 248., 420.] {
+            app.update(&mut vcx, |app, cx| {
+                app.sidebar_width.set(width);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            for (i, selector) in [(0, "sidebar-avatar-box-0"), (1, "sidebar-avatar-box-1")] {
+                let avatar = vcx.debug_bounds(selector).expect("avatar is laid out");
+                let row = app.update(&mut vcx, |app, _| app.sidebar_slots.borrow()[i]);
+                assert_eq!(
+                    row.size.height,
+                    px(SESSION_ROW_HEIGHT - 2. + if i == 0 { 16. } else { 0. })
+                );
+                let branch = TreeBranch::for_row(row, row.top().as_f32() - 10., 1.);
+                assert!(
+                    (branch.tip.x - avatar.left()).abs() < px(0.1),
+                    "the line reaches the avatar"
+                );
+                assert!(
+                    (branch.tip.y - avatar.center().y).abs() < px(0.1),
+                    "the elbow is centered"
+                );
+            }
+        }
     }
 
     #[gpui::test]
@@ -4749,11 +5404,94 @@ mod fold_tests {
             );
         });
     }
+
+    #[gpui::test]
+    fn project_cards_do_not_shrink_or_clip_rows_in_scroll_viewport(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 12);
+        vcx.simulate_resize(gpui::size(px(1200.), px(460.)));
+        app.update(&mut vcx, |app, cx| {
+            for g in 0..6 {
+                let id = label(app, &format!("proj-{g}"), cx);
+                app.set_tab_group(2 * g, Some(id), cx);
+                app.set_tab_group(2 * g + 1, Some(id), cx);
+            }
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        app.update(&mut vcx, |app, _| {
+            let groups = app.sidebar_group_slots.borrow();
+            let rows = app.sidebar_slots.borrow();
+            assert_eq!(groups.len(), 6, "all 6 project cards are laid out");
+            assert_eq!(rows.len(), 12, "all 12 session rows are laid out");
+
+            let min_group_h = px(HEADER_HEIGHT + 2. * SESSION_ROW_HEIGHT);
+            for (g, (_, group_bounds)) in groups.iter().enumerate() {
+                assert!(
+                    group_bounds.size.height >= min_group_h - px(1.),
+                    "card {g} compressed vertically to {:?} (expected >= {:?})",
+                    group_bounds.size.height,
+                    min_group_h
+                );
+                for slot in [2 * g, 2 * g + 1] {
+                    let row = rows[slot];
+                    // `canvas` sits inside `.border_1()` (1px top + 1px bottom), so its
+                    // uncompressed inner height is `SESSION_ROW_HEIGHT - 2.`.
+                    assert!(
+                        row.size.height >= px(SESSION_ROW_HEIGHT - 3.),
+                        "row {slot} compressed vertically to {:?}",
+                        row.size.height
+                    );
+                    assert!(
+                        row.top() >= group_bounds.top()
+                            && row.bottom() <= group_bounds.bottom() + px(1.),
+                        "row {slot} ({:?}..{:?}) clipped outside card {g} ({:?}..{:?})",
+                        row.top(),
+                        row.bottom(),
+                        group_bounds.top(),
+                        group_bounds.bottom(),
+                    );
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_light_follows_a_tangent_round_elbow_without_jumps() {
+        let branch = TreeBranch::new(10., 0., gpui::point(px(30.), px(50.)));
+        assert_eq!(branch.radius, 8.);
+        assert_eq!(branch.point(-1.), gpui::point(px(10.), px(0.)));
+        assert_eq!(branch.point(branch.length() + 1.), branch.tip);
+        let turn_start = branch.vertical();
+        let turn_end = turn_start + branch.radius * std::f32::consts::FRAC_PI_2;
+        for distance in [turn_start, turn_end] {
+            let before = branch.point(distance - 0.01);
+            let after = branch.point(distance + 0.01);
+            assert!((after.x - before.x).abs() < px(0.021));
+            assert!((after.y - before.y).abs() < px(0.021));
+        }
+        let a = branch.point(turn_start + 0.01);
+        assert!((a.x - px(branch.x)).abs() < px(0.001), "vertical tangent");
+        let b = branch.point(turn_end - 0.01);
+        assert!((b.y - branch.tip.y).abs() < px(0.001), "horizontal tangent");
+        for step in 0..branch.length().floor() as usize {
+            let a = branch.point(step as f32);
+            let b = branch.point(step as f32 + 1.);
+            let distance = ((b.x - a.x).as_f32().powi(2) + (b.y - a.y).as_f32().powi(2)).sqrt();
+            assert!(
+                (distance - 1.).abs() < 0.01,
+                "uniform speed through the corner"
+            );
+        }
+    }
 
     #[test]
     fn codex_status_title_is_not_a_task_summary() {
@@ -5201,5 +5939,22 @@ mod tests {
     #[test]
     fn the_heading_keeps_a_floor_on_a_narrow_sidebar() {
         assert_eq!(header_name_avail(60., Some(400.)), HEADER_NAME_FLOOR);
+    }
+
+    #[test]
+    fn relative_age_formats_recent_minutes_hours_days_and_clock_skew() {
+        let now = 10_000_000_000u64;
+        assert_eq!(
+            format_relative_age(now - 30_000, now),
+            t(L10nKey::SidebarTimeJustNow)
+        );
+        // Clock skew (timestamp slightly ahead of local clock) should clamp to "just now".
+        assert_eq!(
+            format_relative_age(now + 15_000, now),
+            t(L10nKey::SidebarTimeJustNow)
+        );
+        assert_eq!(format_relative_age(now - 5 * 60_000, now), "5m");
+        assert_eq!(format_relative_age(now - 15 * 3_600_000, now), "15h");
+        assert_eq!(format_relative_age(now - 3 * 86_400_000, now), "3d");
     }
 }
