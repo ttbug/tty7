@@ -69,7 +69,7 @@ const META_REM: f32 = 11. / 16.;
 
 /// The rail's side inset, for its header tiles, controls and rows alike.
 const RAIL_INSET: f32 = 10.;
-const TREE_PULSE_LENGTH: f32 = 40.;
+const TREE_PULSE_LENGTH: f32 = 48.;
 
 /// One clock per window, armed only by a visible working branch during paint.
 /// Unlike a repeating animation, this stops when the sidebar is hidden or folded.
@@ -194,6 +194,15 @@ fn tree_stroke(window: &mut Window, path: gpui::PathBuilder, ink: gpui::Hsla) {
     }
 }
 
+/// Use the unclipped head distance so the tail stays continuous at tree forks.
+fn tree_light_strength(distance: f32, head: f32) -> f32 {
+    let age = (head - distance) / TREE_PULSE_LENGTH;
+    if !(0. ..=1.).contains(&age) {
+        return 0.;
+    }
+    (1. - age).powi(2)
+}
+
 fn tree_light(
     window: &mut Window,
     branch: TreeBranch,
@@ -207,19 +216,38 @@ fn tree_light(
         return;
     }
     let core = ink.blend(gpui::white().opacity(0.6));
-    for (width, color) in [
-        (10., ink.opacity(0.20)),
-        (5., ink.opacity(0.50)),
-        (2.5, ink),
-        (1., core),
-    ] {
-        let mut path = gpui::PathBuilder::stroke(px(width));
-        path.move_to(branch.point(start));
-        let steps = ((end - start) / 1.5).ceil() as usize;
-        for step in 1..=steps {
-            path.line_to(branch.point(start + (end - start) * step as f32 / steps as f32));
+    // Fixed arc-length slices keep brightness and width consistent across forks.
+    let first = (start / 4.).floor() as usize;
+    let last = (end / 4.).ceil() as usize;
+    for slice in first..last {
+        let from = start.max(slice as f32 * 4.);
+        let to = end.min((slice + 1) as f32 * 4.);
+        let strength = tree_light_strength(((slice as f32 + 0.5) * 4.).min(head), head);
+        for (width, color) in [
+            (2. + 5. * strength, ink.opacity(0.18 * strength)),
+            (0.5 + 1.5 * strength, ink.opacity(0.85 * strength)),
+            (0.4 + 0.5 * strength, core.opacity(0.8 * strength)),
+        ] {
+            let mut path = gpui::PathBuilder::stroke(px(width));
+            path.move_to(branch.point(from));
+            let steps = ((to - from) / 1.).ceil() as usize;
+            for step in 1..=steps {
+                path.line_to(branch.point(from + (to - from) * step as f32 / steps as f32));
+            }
+            tree_stroke(window, path, color);
         }
-        tree_stroke(window, path, color);
+    }
+    if range.contains(&head) {
+        let fade = (head / 6.).min((branch.length() - head) / 6.).clamp(0., 1.);
+        let at = branch.point(head);
+        for (radius, color) in [(3.5, ink.opacity(0.22 * fade)), (1.4, core.opacity(fade))] {
+            let bounds = Bounds::new(
+                at - gpui::point(px(radius), px(radius)),
+                gpui::size(px(radius * 2.), px(radius * 2.)),
+            );
+            window
+                .paint_quad(gpui::fill(bounds, color).corner_radii(gpui::Corners::all(px(radius))));
+        }
     }
 }
 
@@ -245,7 +273,6 @@ fn paint_sidebar_tree(
     tree_stroke(window, path, base);
 
     let phase = (pulse.epoch.elapsed().as_secs_f64() / 1.5).fract() as f32;
-    let breathe = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
     // Paint the union of each status's trunk once; working wins where they overlap.
     for (status, ink) in [
         (AgentStatus::Waiting, waiting),
@@ -256,11 +283,7 @@ fn paint_sidebar_tree(
             continue;
         };
         let layers = if status == AgentStatus::Working {
-            [
-                (8., 0.10 + 0.12 * breathe),
-                (4., 0.20 + 0.20 * breathe),
-                (1.5, 0.55 + 0.35 * breathe),
-            ]
+            [(6., 0.04), (3., 0.08), (1., 0.35)]
         } else {
             [(5., 0.06), (2.5, 0.12), (1., 0.65)]
         };
@@ -303,12 +326,20 @@ fn paint_sidebar_tree(
                 working,
             );
             if branch.visible(mask) {
+                let offset = head - branch.length();
+                let arrival = if offset < 0. {
+                    (1. + offset / 8.).clamp(0., 1.)
+                } else {
+                    (1. - offset / 24.).clamp(0., 1.)
+                };
                 for (radius, color) in [
-                    (5. + 2. * breathe, working.opacity(0.12 + 0.14 * breathe)),
-                    (3. + breathe, working.opacity(0.30 + 0.25 * breathe)),
+                    (3. + 2. * arrival, working.opacity(0.18 * arrival)),
+                    (2. + arrival, working.opacity(0.35 * arrival)),
                     (
-                        1.8 + 0.6 * breathe,
-                        working.blend(gpui::white().opacity(0.45)),
+                        1.2 + 0.6 * arrival,
+                        working
+                            .blend(gpui::white().opacity(0.45 * arrival))
+                            .opacity(0.35 + 0.65 * arrival),
                     ),
                 ] {
                     let bounds = Bounds::new(
@@ -2500,8 +2531,9 @@ impl Tty7App {
                 }
                 let left = bounds.left() + px(8.);
                 let right = bounds.right() - px(8.);
+                let span = (right - left).as_f32();
                 let base_y = bounds.bottom() - px(6.);
-                let rise = px(11.);
+                let rise = px((span / 20.).clamp(8., 11.));
                 let orbit = |t: f32, offset: f32| {
                     gpui::point(
                         left + (right - left) * t,
@@ -2511,10 +2543,10 @@ impl Tty7App {
                 // Two exact halves let the track fade at both ends using GPUI's
                 // two-stop gradients, without a string of visibly joined segments.
                 for (offset, width, alpha) in [
-                    (5., 0.6, 0.08),
-                    (3., 0.7, 0.14),
-                    (0., 3.5, 0.08),
-                    (0., 0.85, 0.48),
+                    (5., 0.6, 0.04),
+                    (3., 0.7, 0.10),
+                    (0., 3., 0.06),
+                    (0., 0.85, 0.44),
                 ] {
                     for (start, end, from, to) in [(0., 0.5, 0., alpha), (0.5, 1., alpha, 0.)] {
                         let a = orbit(start, offset);
@@ -2546,21 +2578,33 @@ impl Tty7App {
                         .corner_radii(gpui::Corners::all(px(radius))),
                     );
                 };
-                for n in 1..20 {
-                    let t = n as f32 / 20.;
+                // Even spacing preserves symmetry; leave the central pair room to glow.
+                let intervals = ((span / 40.).round() as usize).clamp(3, 9) * 2;
+                for n in 1..intervals {
+                    let t = n as f32 / intervals as f32;
+                    if ((t - 0.5) * span).abs() < 17.5 {
+                        continue;
+                    }
                     let fade = 4. * t * (1. - t);
-                    dot(
-                        orbit(t, 0.),
-                        if n % 3 == 0 { 0.95 } else { 0.65 },
-                        brand_track.opacity(0.45 * fade),
-                    );
+                    dot(orbit(t, 0.), 0.6, brand_track.opacity(0.32 * fade));
                 }
-                for t in [0.47, 0.53] {
+                // Keep the pair 15px apart as the sidebar resizes.
+                for offset in [-7.5, 7.5] {
+                    let t = 0.5 + offset / span;
                     let at = orbit(t, 0.);
-                    for (radius, alpha) in [(6., 0.04), (4.4, 0.08), (2.7, 0.22), (1.6, 0.90)] {
+                    for (radius, alpha) in [
+                        (5., 0.015),
+                        (4.4, 0.022),
+                        (3.8, 0.035),
+                        (3.2, 0.055),
+                        (2.6, 0.09),
+                        (2., 0.15),
+                        (1.5, 0.28),
+                        (1.1, 0.72),
+                    ] {
                         dot(at, radius, brand_glow.opacity(alpha));
                     }
-                    dot(at, 0.7, brand_glow.blend(gpui::white().opacity(0.75)));
+                    dot(at, 0.5, brand_glow.blend(gpui::white().opacity(0.70)));
                 }
             },
         )
@@ -3955,6 +3999,27 @@ mod fold_tests {
     use super::*;
     use crate::ui::app::test_window::harness_with_tabs;
     use gpui::TestAppContext;
+
+    #[test]
+    fn comet_tail_fades_behind_the_head_without_wrapping() {
+        let head = 80.;
+        assert_eq!(tree_light_strength(head + 1., head), 0.);
+        assert_eq!(tree_light_strength(head, head), 1.);
+        assert_eq!(tree_light_strength(head - TREE_PULSE_LENGTH, head), 0.);
+        assert_eq!(tree_light_strength(head - TREE_PULSE_LENGTH - 1., head), 0.);
+        let mut previous = 0.;
+        for step in 0..=48 {
+            let strength = tree_light_strength(head - TREE_PULSE_LENGTH + step as f32, head);
+            assert!(strength >= previous && strength <= 1.);
+            previous = strength;
+        }
+        // A clipped branch must retain the original tail's brightness.
+        assert_eq!(
+            tree_light_strength(head - TREE_PULSE_LENGTH / 2., head),
+            0.25
+        );
+        assert_eq!(tree_light_strength(0., TREE_PULSE_LENGTH), 0.);
+    }
 
     /// Bounds a row registered for itself while it was on screen. A folded
     /// row leaves the default rectangle behind, and that is what stops a pane
