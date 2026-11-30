@@ -69,7 +69,7 @@ const META_REM: f32 = 11. / 16.;
 
 /// The rail's side inset, for its header tiles, controls and rows alike.
 const RAIL_INSET: f32 = 10.;
-const TREE_PULSE_LENGTH: f32 = 48.;
+const TREE_PULSE_LENGTH: f32 = 64.;
 
 /// One clock per window, armed only by a visible working branch during paint.
 /// Unlike a repeating animation, this stops when the sidebar is hidden or folded.
@@ -200,7 +200,7 @@ fn tree_light_strength(distance: f32, head: f32) -> f32 {
     if !(0. ..=1.).contains(&age) {
         return 0.;
     }
-    (1. - age).powi(2)
+    1. - age
 }
 
 fn tree_light(
@@ -224,9 +224,9 @@ fn tree_light(
         let to = end.min((slice + 1) as f32 * 4.);
         let strength = tree_light_strength(((slice as f32 + 0.5) * 4.).min(head), head);
         for (width, color) in [
-            (2. + 5. * strength, ink.opacity(0.18 * strength)),
-            (0.5 + 1.5 * strength, ink.opacity(0.85 * strength)),
-            (0.4 + 0.5 * strength, core.opacity(0.8 * strength)),
+            (3. + 7. * strength, ink.opacity(0.32 * strength)),
+            (1. + 2. * strength, ink.opacity(0.95 * strength)),
+            (0.7 + 0.8 * strength, core.opacity(0.9 * strength)),
         ] {
             let mut path = gpui::PathBuilder::stroke(px(width));
             path.move_to(branch.point(from));
@@ -240,7 +240,7 @@ fn tree_light(
     if range.contains(&head) {
         let fade = (head / 6.).min((branch.length() - head) / 6.).clamp(0., 1.);
         let at = branch.point(head);
-        for (radius, color) in [(3.5, ink.opacity(0.22 * fade)), (1.4, core.opacity(fade))] {
+        for (radius, color) in [(5., ink.opacity(0.38 * fade)), (2., core.opacity(fade))] {
             let bounds = Bounds::new(
                 at - gpui::point(px(radius), px(radius)),
                 gpui::size(px(radius * 2.), px(radius * 2.)),
@@ -272,7 +272,7 @@ fn paint_sidebar_tree(
     }
     tree_stroke(window, path, base);
 
-    let phase = (pulse.epoch.elapsed().as_secs_f64() / 1.5).fract() as f32;
+    let phase = (pulse.epoch.elapsed().as_secs_f64() / 2.2).fract() as f32;
     // Paint the union of each status's trunk once; working wins where they overlap.
     for (status, ink) in [
         (AgentStatus::Waiting, waiting),
@@ -2622,26 +2622,45 @@ impl Tty7App {
                 h_flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(
-                        gpui::svg()
-                            .path("icons/terminal.svg")
-                            .size(px(22.))
-                            .text_color(cx.theme().accent),
-                    )
+                    .max_w_full()
                     .child(
                         div()
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(cx.theme().foreground)
-                            .child("xview"),
+                            .relative()
+                            .size(px(32.))
+                            .flex_shrink_0()
+                            .child(
+                                gpui::svg()
+                                    .path("icons/xview-branches.svg")
+                                    .size(px(32.))
+                                    .text_color(cx.theme().accent.opacity(0.55)),
+                            )
+                            .child(
+                                div().absolute().inset_0().child(
+                                    gpui::svg()
+                                        .path("icons/xview-mark.svg")
+                                        .size(px(32.))
+                                        .text_color(cx.theme().accent),
+                                ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("xview"),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().muted_foreground.opacity(0.85))
+                                    .child(t(L10nKey::SidebarProductTagline)),
+                            ),
                     ),
-            )
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(10.5))
-                    .text_color(cx.theme().muted_foreground.opacity(0.85))
-                    .child(t(L10nKey::SidebarProductTagline)),
             )
             .child(brand_arc);
         let running_count = self
@@ -4008,7 +4027,7 @@ mod fold_tests {
         assert_eq!(tree_light_strength(head - TREE_PULSE_LENGTH, head), 0.);
         assert_eq!(tree_light_strength(head - TREE_PULSE_LENGTH - 1., head), 0.);
         let mut previous = 0.;
-        for step in 0..=48 {
+        for step in 0..=64 {
             let strength = tree_light_strength(head - TREE_PULSE_LENGTH + step as f32, head);
             assert!(strength >= previous && strength <= 1.);
             previous = strength;
@@ -4016,7 +4035,7 @@ mod fold_tests {
         // A clipped branch must retain the original tail's brightness.
         assert_eq!(
             tree_light_strength(head - TREE_PULSE_LENGTH / 2., head),
-            0.25
+            0.5
         );
         assert_eq!(tree_light_strength(0., TREE_PULSE_LENGTH), 0.);
     }

@@ -6,6 +6,9 @@
 
 ## 已完成
 
+- 已构建包含新品牌标识和增强彗星拖尾的 Apple Silicon DMG／updater ZIP，输出至 `dist/local-20261130-xview-logo/`，旧产物及 staging 保留。镜像 CRC、只读挂载入口、版本、ad-hoc 签名、三个 arm64 二进制与 release UUID 比对、ZIP 完整性通过；桌面视觉效果待确认。
+- 侧边栏品牌区按确认的概念图接入原创 X／终端提示符标识：两层 SVG 使用主题强调色与低透明度分支，32px 图形与右侧左对齐的品牌名、副标题组成整体；保留原有弧线和多语言文案。侧边栏 66 项测试、主程序编译、格式与差异检查通过；桌面实际观感、深浅主题及窄宽度的品牌区视觉效果待确认，未重新打包。
+- 根据拖尾不明显的反馈，运行态彗星尾迹由 48px 增至 64px，亮度由平方衰减改为线性衰减，增强光晕与亮核，并将周期由 1.5 秒放缓至 2.2 秒；沿用可见运行态按需刷新。侧边栏 66 项测试、主程序编译、格式和差异检查通过；实际桌面观感及 GPU 开销仍待确认，未重新打包。
 - 已构建包含彗星拖尾与品牌区弧线精修的 Apple Silicon DMG 和 updater ZIP，存于 `dist/local-20261130-comet-arc/`，旧产物与 staging 均保留。镜像 CRC、只读挂载入口、版本、ad-hoc 签名、三个 arm64 二进制及其 release UUID、ZIP 完整性通过；真实桌面观感待确认。
 - 品牌区弧线已完成静态精修：双亮点保持居中对称并固定相距 15px，缩小亮芯与外圈光晕、细化透明度层次；普通节点按宽度对称分布并避开中央亮点，辅助轨道降低亮度，弧高在 8～11px 间随宽度调整。复用现有画布和主题色，不增加动画或依赖。侧边栏 66 项测试、主程序编译、格式和差异检查通过；真实桌面观感待确认，未重新打包。
 - 侧边栏运行态流光已改为彗星拖尾：48px 尾迹沿路径向后逐渐变细、变暗，前端加入淡入淡出的小亮核；运行连线改为低亮常驻底线，头像连接点在光头抵达时短暂亮起。复用既有圆弧路径、公共树干和约 24fps 按需续帧，不改状态与交互。侧边栏 66 项测试、主程序编译、格式和差异检查通过；真实桌面观感与 GPU 开销待确认，未重新打包。
@@ -85,6 +88,9 @@
 
 ## 最近验证
 
+- 2026-11-30 新品牌标识本地打包：release 主程序与 updater 离线构建通过；DMG 为 38590622 bytes，SHA-256 `2d65c94bc0bcf69408ada494c5f49ba41e0a41e4b9ebcf2847479da5090217bc`；ZIP 为 33636091 bytes，SHA-256 `b3e0f9ec00ee3aa8c1a580aa542486a7e6201700b0b578debec46227585d7262`。DMG CRC VALID、只读挂载入口、版本 26.10.0、严格签名和三个 thin arm64 可执行文件与 release UUID 比对通过，ZIP 完整性通过；挂载已卸载。镜像创建和挂载因沙箱设备不可用在沙箱外执行；采用 ad-hoc 签名、未公证，仅供本机测试。
+- 2026-11-30 侧边栏品牌标识：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（66 passed）、`cargo check -p tty7 --offline`、`cargo fmt --check` 和 `git diff --check` 通过；仅有既有未使用函数、测试链接器 unwind 和依赖未来兼容性提示。尚未启动桌面窗口核验新标识与副标题排版。
+- 2026-11-30 彗星拖尾增强：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（66 passed）、`cargo check -p tty7 --offline`、`cargo fmt --check`、`git diff --check` 通过；中点亮度断言更新为 50％，未进行桌面视觉检查。编译仅有既有警告。
 - 2026-11-30 彗星拖尾与品牌弧线本地打包：release 主程序和 updater 离线构建通过；DMG 大小 38588542 bytes，SHA-256 `475dbe05f98c1c402a516b521072a505a0d4ce2f9ad564cdd2f2500e20211386`，ZIP 大小 33636033 bytes，SHA-256 `24d8db0fefb328685f06d2adcaa3ed916d23de340643aa7e28d1972ade969067`。DMG CRC VALID、只读挂载安装入口、版本 26.10.0、严格签名、三个 thin arm64 可执行文件与 release UUID 比对、ZIP 完整性通过；挂载已卸载。镜像创建和挂载因沙箱设备不可用在沙箱外执行；ad-hoc 签名、未公证，仅供本机测试。
 - 2026-11-30 品牌区弧线与双亮点精修：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（66 passed）、`cargo check -p tty7 --offline`、`cargo fmt --check` 和 `git diff --check` 通过。保持原有曲线连续性、两端渐隐及交互，既有 180／248／420px 侧边栏布局回归通过；仅有既有未使用函数、测试链接器 unwind 和依赖未来兼容性提示。未启动真实桌面窗口确认光晕效果，未重新打包。
 - 2026-11-30 彗星拖尾脉冲：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（66 passed）、`cargo check -p tty7 --offline`、`cargo fmt --check` 和 `git diff --check` 通过。新增拖尾亮度单调衰减、头部前方／尾部之外不发光及周期末尾消退的边界测试，既有圆弧路径、头像对齐及仅可见运行态续帧回归通过。仅有既有未使用函数、测试链接器 unwind 和依赖未来兼容性提示；未启动真实桌面窗口或测量 GPU 开销，未重新打包。

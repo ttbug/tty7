@@ -25,6 +25,8 @@ impl AssetSource for Assets {
 fn agent_icon(path: &str) -> Option<&'static [u8]> {
     let bytes: &'static [u8] = match path {
         "icons/terminal.svg" => include_bytes!("../../assets/icons/terminal.svg"),
+        "icons/xview-mark.svg" => include_bytes!("../../assets/icons/xview-mark.svg"),
+        "icons/xview-branches.svg" => include_bytes!("../../assets/icons/xview-branches.svg"),
         "icons/git-branch.svg" => include_bytes!("../../assets/icons/git-branch.svg"),
         "icons/pin.svg" => include_bytes!("../../assets/icons/pin.svg"),
         // Deliberately not `refresh.svg`: the panel header already carries a
