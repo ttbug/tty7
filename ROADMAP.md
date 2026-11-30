@@ -6,6 +6,7 @@
 
 ## 已完成
 
+- 已修复 Codex 共享 app-server 从其他终端启动时，因缺少 `TTY7`／`TTY7_PANE` 导致状态 Hook 被丢弃、侧边栏停留「就绪」的问题：Codex 可通过本地 socket 提交无窗格编号的事件，服务端仅按已知 session 或同目录唯一未绑定会话的 Codex 窗格接收，不跨目录猜测、不覆盖其他 session；缺少 tty7 环境的上报失败后不向其他终端写入 OSC。新增两项回归先复现再修复，相关 240 项测试、主程序编译、格式和差异检查通过；尚未替换已安装应用或进行真实 Codex 联调。
 - 品牌区弧线上的两个青色光点已从左侧移至曲线 47％、53％ 位置，保持间距并关于曲线中点对称。侧边栏 65 项测试、格式和差异检查通过，真实桌面观感待确认。
 - 已参考截图重绘侧边栏品牌区弧线：22px 高度内叠加主轨道与两条暗色辅助轨道，两端渐隐；沿主轨道分布细小节点，并加入两个带浅色亮芯与多层柔光的高亮节点。轨道与光点颜色从当前主题派生，随侧边栏宽度自适应；侧边栏 65 项测试、格式和差异检查通过，真实桌面观感待确认。
 - 侧边栏 `xview` 下方已从版本号改为品牌副标题，复用现有国际化文案，中文精确显示「All In One 终端工作台」。侧边栏与国际化共 73 项测试、格式和差异检查通过。
@@ -80,6 +81,7 @@
 
 ## 最近验证
 
+- 2026-11-30 Codex 共享 app-server 状态上报修复：新增缺失环境变量与无窗格编号归属测试，修复前两项均失败，修复后 `cargo test -p tty7-core --lib --offline -- core::agent_hooks:: daemon::pane::`（240 passed）、`cargo check --bin tty7-app --offline`、`cargo fmt --check` 和 `git diff --check` 通过；覆盖跨目录拒绝、缺少 session／目录拒绝、同目录多窗格歧义拒绝、已知 session 保持归属及外部 session 不覆盖已绑定窗格。编译仅有既有警告；未重新打包或替换正在运行的应用。
 - 2026-11-30 品牌区双光点居中：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（65 passed）、`cargo fmt --check` 和 `git diff --check` 通过；未进行真实桌面视觉确认，未重新打包 DMG／ZIP。
 - 2026-11-30 18:18 品牌区多层轨道弧线的 Apple Silicon DMG／ZIP：`cargo build --release --locked --target aarch64-apple-darwin`（7m44s，仅既有 `download_file` 未使用警告）与 `cargo build --release --locked --features updater --bin tty7-updater --target aarch64-apple-darwin` 通过；`bash .github/scripts/bundle-macos.sh aarch64-apple-darwin arm64`（hdiutil 沙箱外执行）生成 `dist/tty7-26.10.0-macos-arm64.dmg`（38585369 bytes，SHA-256 `6fdcdf46d1a33ef76fdbbc031301c5fea21667656839fd5f51b84a857df22234`）与同目录 ZIP（33634313 bytes，SHA-256 `e67725fde16b2f045a14b8609280731e7a85eb47566dd47c24db1c20c21c5799`）。DMG CRC VALID、ZIP 完整性、只读挂载含 `tty7.app` 与 `/Applications` 入口、`CFBundleShortVersionString=26.10.0`、三个 thin arm64 可执行文件、ad-hoc `codesign --verify --deep --strict` 及包内／release `dwarfdump` UUID 比对（tty7-app `0CDFD7F4-13B5-3BF6-AF7D-DF65C9F0855C`、tty7 `073A9F39-FDF9-353C-8182-069B392E6F83`、tty7-updater `40728CE2-0C11-3B30-BBDD-BA3D6F9C7F2E`）均通过；旧 `dist/` 备份至 `.tmp/dmg-build/prev-dist-20261130-180939/`；未进行 Developer ID 签名或公证，未启动桌面窗口做视觉确认。
 - 2026-11-30 18:07 品牌区多层轨道弧线：使用两个相切的二次曲线半弧分别实现两端渐隐，新增辅助轨道、轨道小点与双高亮光点，绘制高度从 12px 增至 22px。`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（65 passed）、`cargo fmt --check` 和 `git diff --check` 通过；未启动真实桌面窗口做截图比对，未重新打包。

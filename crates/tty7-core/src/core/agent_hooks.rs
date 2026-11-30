@@ -33,10 +33,14 @@ pub fn run_agent_hook(agent: &str, event: &str) {
         return;
     };
     let body = build_hook_body(agent, event, &input);
-    if report_to_daemon(&body) {
+    if report_to_daemon(agent, &body) {
         return;
     }
-    write_to_controlling_tty(&hook_sequence(&tty_body(&body)));
+    // A shared Codex app-server can belong to another terminal. Its tty is
+    // not the session's, so an unowned report must stay on the socket path.
+    if has_tty7_marker || tty7_process_owner {
+        write_to_controlling_tty(&hook_sequence(&tty_body(&body)));
+    }
 }
 
 /// Hand the report to the daemon that owns this pane, over its socket.
@@ -50,16 +54,22 @@ pub fn run_agent_hook(agent: &str, event: &str) {
 /// environment points at no daemon, at a daemon that predates this message,
 /// or at a pane it does not run in (see `DaemonPane::report_agent_event`)
 /// falls back to the tty.
-fn report_to_daemon(body: &str) -> bool {
-    let Some(pane) = std::env::var(crate::daemon::pane::TTY7_PANE_ENV)
-        .ok()
-        .and_then(|p| p.trim().parse::<u64>().ok())
-    else {
+fn report_to_daemon(agent: &str, body: &str) -> bool {
+    let named = std::env::var(crate::daemon::pane::TTY7_PANE_ENV).ok();
+    let Some(pane) = hook_report_pane(agent, named.as_deref()) else {
         return false;
     };
     crate::client::PaneClient::local()
         .report_agent_event(pane, std::process::id(), body)
         .is_ok()
+}
+
+fn hook_report_pane(agent: &str, named: Option<&str>) -> Option<u64> {
+    named
+        .and_then(|p| p.trim().parse::<u64>().ok())
+        // Zero is not a real pane: ask the daemon to resolve Codex's report
+        // by its session/directory when the shared app-server has no pane.
+        .or_else(|| (agent == "codex").then_some(0))
 }
 
 #[cfg(not(unix))]
@@ -92,7 +102,9 @@ fn effective_agent(agent: &str, ran_by_grok: bool) -> &str {
 }
 
 fn hook_runner_enabled(agent: &str, has_tty7_marker: bool, tty7_process_owner: bool) -> bool {
-    has_tty7_marker || (agent == HookAgent::MiniMaxCode.slug() && tty7_process_owner)
+    has_tty7_marker
+        || agent == "codex"
+        || (agent == HookAgent::MiniMaxCode.slug() && tty7_process_owner)
 }
 
 #[cfg(unix)]
@@ -3746,6 +3758,19 @@ mod tests {
         assert_eq!(effective_agent("grok", true), "grok");
         assert_eq!(effective_agent("claude", false), "claude");
         assert_eq!(effective_agent("grok", false), "grok");
+    }
+
+    #[test]
+    fn codex_hook_runs_without_the_app_servers_terminal_environment() {
+        assert!(hook_runner_enabled("codex", false, false));
+        assert_eq!(hook_report_pane("codex", None), Some(0));
+        assert_eq!(hook_report_pane("codex", Some("invalid")), Some(0));
+        assert_eq!(hook_report_pane("codex", Some(" 738 ")), Some(738));
+        assert_eq!(hook_report_pane("claude", None), None);
+        assert_eq!(hook_report_pane("claude", Some("invalid")), None);
+        assert_eq!(hook_report_pane("claude", Some("738")), Some(738));
+        assert!(!hook_runner_enabled("claude", false, false));
+        assert!(!hook_runner_enabled("minimax-code", false, false));
     }
 
     #[test]

@@ -4004,6 +4004,9 @@ pub struct CodexCandidate {
 /// started (`cleared`) goes to one that had a session before and any other to
 /// one yet to report, and the named pane breaks a tie that still stands.
 /// `None` is no pane, or no telling which.
+/// With no named pane (`0`), only a known session or one fresh pane in the
+/// reported directory can own it: an app-server started outside tty7 must
+/// not borrow another directory or replace an unrelated session.
 ///
 /// jcode is built the same way — its sessions share one background server
 /// that runs every session's hooks with the environment of whichever client
@@ -4021,6 +4024,14 @@ pub fn codex_report_target(
         && let Some(owner) = codex().find(|p| p.session.as_deref() == Some(session))
     {
         return Some(owner.pane);
+    }
+    if named == 0 {
+        session.filter(|s| !s.is_empty())?;
+        let cwd = cwd?;
+        let mut fresh = codex()
+            .filter(|p| p.session.is_none() && p.cwd.as_deref().is_some_and(|c| same_dir(c, cwd)));
+        let owner = fresh.next()?;
+        return fresh.next().is_none().then_some(owner.pane);
     }
     let here: Vec<&CodexCandidate> = codex()
         .filter(|p| {
@@ -4742,6 +4753,58 @@ mod tests {
         };
         assert_eq!(twin(7), Some(7), "a tie goes to the pane the hook named");
         assert_eq!(twin(1), None, "and is no one's otherwise");
+    }
+
+    #[test]
+    fn an_unaddressed_codex_report_requires_a_session_or_a_fresh_pane_in_its_directory() {
+        let fresh = CodexCandidate {
+            pane: 8,
+            runs_codex: true,
+            cwd: Some(PathBuf::from("/work/a")),
+            session: None,
+        };
+        let target = |panes: &[CodexCandidate], session, cwd: Option<&str>| {
+            codex_report_target(panes, 0, session, cwd.map(Path::new), false)
+        };
+        assert_eq!(
+            target(&[fresh.clone()], Some("new"), Some("/work/a")),
+            Some(8)
+        );
+        assert_eq!(
+            target(&[fresh.clone()], Some("outside"), Some("/work/elsewhere")),
+            None,
+            "an app-server outside tty7 must not claim an unrelated directory"
+        );
+        assert_eq!(target(&[fresh.clone()], Some("new"), None), None);
+        assert_eq!(target(&[fresh.clone()], None, Some("/work/a")), None);
+        assert_eq!(
+            target(
+                &[
+                    fresh.clone(),
+                    CodexCandidate {
+                        pane: 9,
+                        ..fresh.clone()
+                    }
+                ],
+                Some("new"),
+                Some("/work/a")
+            ),
+            None,
+            "two fresh panes in the same directory are ambiguous"
+        );
+        let bound = CodexCandidate {
+            session: Some("known".into()),
+            ..fresh
+        };
+        assert_eq!(
+            target(&[bound.clone()], Some("known"), Some("/changed")),
+            Some(8)
+        );
+        assert_eq!(
+            target(&[bound], Some("outside"), Some("/work/a")),
+            None,
+            "an outside session must not replace a pane's known session"
+        );
     }
 
     #[test]
