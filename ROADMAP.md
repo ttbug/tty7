@@ -6,6 +6,7 @@
 
 ## 已完成
 
+- 已补齐 Codex 重启恢复时缺失会话 ID 的兜底：daemon 加载持久化数据时保留已有 ID，优先从已保存的 `codex resume <id>` 参数补回，否则用状态标题中的完整 UUID／截断前缀匹配本宿主机同目录唯一的用户会话；拒绝歧义、损坏元数据、子 Agent 和原生 SSH 窗格的本机历史匹配。补回的 ID 随正常持久化保存，不受最近 500 条历史列表限制。95 项相关测试、桌面端与远程 server 编译、格式和差异检查通过，并已用本次旧会话完成隔离恢复命令与持久化验证；尚未重新打包、替换已安装应用或进行真实桌面重启联调。
 - 已构建包含彗星拖尾与品牌区弧线精修的 Apple Silicon DMG 和 updater ZIP，存于 `dist/local-20261130-comet-arc/`，旧产物与 staging 均保留。镜像 CRC、只读挂载入口、版本、ad-hoc 签名、三个 arm64 二进制及其 release UUID、ZIP 完整性通过；真实桌面观感待确认。
 - 品牌区弧线已完成静态精修：双亮点保持居中对称并固定相距 15px，缩小亮芯与外圈光晕、细化透明度层次；普通节点按宽度对称分布并避开中央亮点，辅助轨道降低亮度，弧高在 8～11px 间随宽度调整。复用现有画布和主题色，不增加动画或依赖。侧边栏 66 项测试、主程序编译、格式和差异检查通过；真实桌面观感待确认，未重新打包。
 - 侧边栏运行态流光已改为彗星拖尾：48px 尾迹沿路径向后逐渐变细、变暗，前端加入淡入淡出的小亮核；运行连线改为低亮常驻底线，头像连接点在光头抵达时短暂亮起。复用既有圆弧路径、公共树干和约 24fps 按需续帧，不改状态与交互。侧边栏 66 项测试、主程序编译、格式和差异检查通过；真实桌面观感与 GPU 开销待确认，未重新打包。
@@ -85,6 +86,7 @@
 
 ## 最近验证
 
+- 2026-12-01 Codex 缺失会话 ID 的重启恢复兜底：新增重启加载回归测试，修复前无法从已保存的 resume 参数恢复 ID，修复后 `cargo test -p tty7-core --lib --offline -- core::agent_history:: core::machine::`（95 passed，含 7 项新增回归）、`cargo check -p tty7 -p tty7-server --offline`、`cargo build -p tty7-core --lib --offline`、`cargo fmt --all --check` 和 `git diff --check` 通过。覆盖已有 ID／启动参数优先、完整 UUID／两种截断符、同目录唯一匹配、歧义拒绝、非法标题／损坏元数据／子 Agent 拒绝、SSH 隔离及超过 500 个历史记录。隔离程序以重启前窗格 738 的标题和目录读取真实 Codex 元数据，准确生成 `codex resume 01a22bfd-78c3-7360-8465-2811cfec935c`，并验证补回 ID 的保存与重新读取；仅写入临时副本，未执行恢复命令或改动运行中的会话。编译仅有既有警告；未重新打包或替换已安装应用，真实桌面重启联调待确认。
 - 2026-11-30 彗星拖尾与品牌弧线本地打包：release 主程序和 updater 离线构建通过；DMG 大小 38588542 bytes，SHA-256 `475dbe05f98c1c402a516b521072a505a0d4ce2f9ad564cdd2f2500e20211386`，ZIP 大小 33636033 bytes，SHA-256 `24d8db0fefb328685f06d2adcaa3ed916d23de340643aa7e28d1972ade969067`。DMG CRC VALID、只读挂载安装入口、版本 26.10.0、严格签名、三个 thin arm64 可执行文件与 release UUID 比对、ZIP 完整性通过；挂载已卸载。镜像创建和挂载因沙箱设备不可用在沙箱外执行；ad-hoc 签名、未公证，仅供本机测试。
 - 2026-11-30 品牌区弧线与双亮点精修：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（66 passed）、`cargo check -p tty7 --offline`、`cargo fmt --check` 和 `git diff --check` 通过。保持原有曲线连续性、两端渐隐及交互，既有 180／248／420px 侧边栏布局回归通过；仅有既有未使用函数、测试链接器 unwind 和依赖未来兼容性提示。未启动真实桌面窗口确认光晕效果，未重新打包。
 - 2026-11-30 彗星拖尾脉冲：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（66 passed）、`cargo check -p tty7 --offline`、`cargo fmt --check` 和 `git diff --check` 通过。新增拖尾亮度单调衰减、头部前方／尾部之外不发光及周期末尾消退的边界测试，既有圆弧路径、头像对齐及仅可见运行态续帧回归通过。仅有既有未使用函数、测试链接器 unwind 和依赖未来兼容性提示；未启动真实桌面窗口或测量 GPU 开销，未重新打包。
