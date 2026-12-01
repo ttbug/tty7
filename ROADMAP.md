@@ -6,6 +6,7 @@
 
 ## 已完成
 
+- 已修复侧边栏固定目录分组下新建会话切换目录后不更新分组的问题：`EntryWatch` 新增 `at` 与 `observe_change` 同时追踪进入和离开目录边沿，`settle_sidebar_groups` 在会话 `cd` 离开所属固定目录分组时释放原绑定并跟随新目录（或切换到另一固定目录），纯标签固定分组、手动拖入外部会话以及清除分组绑定目录后仍保留原分组；同步修复点击未固定自动分组 `+` 新建会话时错误继承当前固定分组的缺陷。`core::group_key::` 26 项、`ui::tab_sidebar::` 72 项测试、编译、格式与差异检查通过；未重新打包 DMG／ZIP，真实桌面交互待确认。
 - 已接入 Antigravity CLI 真实会话名：在会话所在宿主机只读查询 `.gemini/antigravity-cli/conversation_summaries.db`，按完整 `conversation_id` 定向读取标题，不与 IDE 数据库混用；侧边栏与顶部标题复用现有约 5 秒刷新、宿主／Agent／会话 ID 隔离及旧查询结果丢弃逻辑，无标题时显示「新会话」，手动命名继续优先。106 项相关测试、桌面端与远程 server 编译、格式和差异检查通过；新代码已只读验证当前会话可读取为「修改顶部搜索框UI设计」。未重新打包或替换已安装应用，真实桌面与 SSH 联调待确认。
 - 新建未命名会话在侧边栏与顶部标题中已统一显示「新会话」：普通终端的工作目录回退、与目录相同的 shell 标题及 Agent 尚无会话名时使用本地化占位，手动命名、程序标题与已生成的 Agent 会话名继续优先显示；复用现有国际化机制补齐中、英、日、俄文案。134 项相关测试、主程序编译、格式和差异检查通过；真实桌面显示待确认，未重新打包或替换已安装应用。
 - 侧边栏分组固定图标已支持再次点击取消固定：复用现有取消固定逻辑，会话保留并返回自动分组；鼠标按下与点击均阻止事件冒泡，避免误触折叠或分组拖动，提示同步包含「取消固定」。更新旧行为回归并新增完整两次点击流程测试，侧边栏 67 项测试、主程序编译、格式和差异检查通过；真实桌面交互待确认，未重新打包或替换已安装应用。
@@ -90,6 +91,7 @@
 
 ## 最近验证
 
+- 2026-12-01 16:21 侧边栏固定目录分组随 `cd` 更新及自动分组 `+` 修复：`cargo test -p tty7-core --lib core::group_key:: --offline`（26 passed，含 2 项 `EntryWatch::observe_change`／`at` 新测试）、`cargo test -p tty7 --bin tty7-app 'ui::tab_sidebar::' --offline`（72 passed，含 5 项离开固定目录、立即 `cd`、纯标签保留、外部拖入保留、清空目录保留及自动分组入组测试）、`cargo check -p tty7 --bin tty7-app --offline`、`cargo fmt --all --check` 和 `git diff --check` 均通过（编译链接仅既有 `download_file` 未使用、unwind 与依赖未来兼容性提示；编译链接在沙箱内指定 `DEVELOPER_DIR` 与 `SDKROOT` 执行）。未重新打包 DMG／ZIP，未启动真实桌面验证。
 - 2026-12-01 Antigravity CLI 会话名接入：新增数据库读取回归先复现返回空标题，修复后 `cargo test -p tty7-core --lib --offline core::agent_history::`（35 passed）及 `cargo test -p tty7 --bin tty7-app --offline -- 'terminal::agent_title::' 'ui::tab_sidebar::' 'terminal::view::gpui_tests::live_agent_title_tracks_identity_and_skips_nested_remote_sessions'`（71 passed）通过；覆盖 CLI／IDE 数据库隔离、完整 ID／参数化查询、WAL 重命名、空白标题、缺失／损坏数据库、宿主与 Agent 隔离、旧查询结果丢弃及 `agy` 不再作为已命名会话标题。`cargo check -p tty7 -p tty7-server --offline`、`cargo fmt --all --check` 和 `git diff --check` 通过；隔离程序使用新代码只读查询真实会话 `e24ddea1-fb1c-4859-8fbc-ee79dce9b6e8`，与数据库原始查询一致，返回「修改顶部搜索框UI设计」。仅有既有编译／链接警告；未改动真实数据库内容，未重新打包或替换已安装应用，真实桌面与 SSH 联调待确认。
 - 2026-12-01 新会话标题占位：四项回归修复前均失败，修复后 `cargo test -p tty7 --bin tty7-app --offline -- 'ui::tab_sidebar::' 'ui::tab_strip::' 'ui::i18n::'`（134 passed）、`cargo check -p tty7 --bin tty7-app --offline`、`cargo fmt --all --check` 和 `git diff --check` 通过；覆盖目录回退、shell 的目录／主机前缀标题、Agent 无标题／空白标题、保留已生成会话名、程序标题和手动命名，以及四语文案完整性。编译与链接存在既有警告，未重新打包、替换已安装应用或进行真实桌面显示验证。
 - 2026-12-01 侧边栏固定图标再次点击取消固定：两项点击回归修复前均失败，修复后 `cargo test -p tty7 --bin tty7-app --offline 'ui::tab_sidebar::'`（67 passed）、`cargo check -p tty7 --bin tty7-app --offline`、`cargo fmt --all --check` 和 `git diff --check` 通过；覆盖自动分组首次固定与再次取消、会话保留、回到自动分组及不误触折叠。编译存在既有 `download_file` 未使用、链接器 unwind 和依赖未来兼容性警告；未重新打包、替换已安装应用或进行真实桌面交互验证。

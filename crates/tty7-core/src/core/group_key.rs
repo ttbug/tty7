@@ -327,14 +327,25 @@ pub fn place(
     auto.map(GroupKey::Auto)
 }
 
+/// What changed when [`EntryWatch::observe_change`] looked at a tab's
+/// current pinned folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderTransition {
+    pub left: Option<GroupId>,
+    pub entered: Option<GroupId>,
+}
+
 /// Edge detection for rule 2: a tab joins a pinned folder when its cwd
-/// *enters* the folder, not whenever it happens to be inside.
+/// *enters* the folder, and leaves a folder-backed pinned group when its cwd
+/// *leaves* that folder.
 ///
 /// The difference is the user's say. A tab dragged out of a folder group while
 /// it is still sitting in the folder has been told where to go; re-applying
-/// "inside means member" on the next frame would put it straight back. So the
-/// watch remembers which pinned folder the tab was last seen in, and only a
-/// change of answer — outside to inside, or one folder to another — counts.
+/// "inside means member" on the next frame would put it straight back. Equally,
+/// a tab placed into a folder group while sitting outside it must not be
+/// kicked out until it actually enters and later leaves. So the watch remembers
+/// which pinned folder the tab was last seen in, and only a change of answer
+/// — outside to inside, inside to outside, or one folder to another — counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EntryWatch {
     /// `None` until the tab is first looked at; then the folder it was in.
@@ -358,15 +369,34 @@ impl EntryWatch {
         Self { last: Some(None) }
     }
 
+    /// For a tab known to start inside `folder`, so an immediate `cd` away
+    /// before the first settled frame still reports leaving `folder`.
+    pub fn at(folder: Option<GroupId>) -> Self {
+        Self { last: Some(folder) }
+    }
+
+    /// Records that the tab is now in `now` (the deepest pinned folder
+    /// containing it, if any), and answers the folder it just left and/or
+    /// entered.
+    pub fn observe_change(&mut self, now: Option<GroupId>) -> FolderTransition {
+        let transition = match self.last {
+            Some(before) if before != now => FolderTransition {
+                left: before,
+                entered: now,
+            },
+            _ => FolderTransition {
+                left: None,
+                entered: None,
+            },
+        };
+        self.last = Some(now);
+        transition
+    }
+
     /// Records that the tab is now in `now` (the deepest pinned folder
     /// containing it, if any), and answers the folder it just entered.
     pub fn observe(&mut self, now: Option<GroupId>) -> Option<GroupId> {
-        let entered = match self.last {
-            Some(before) => now.filter(|g| before != Some(*g)),
-            None => None,
-        };
-        self.last = Some(now);
-        entered
+        self.observe_change(now).entered
     }
 }
 
@@ -591,6 +621,84 @@ mod tests {
         let mut watch = EntryWatch::fresh();
         watch.observe(Some(a));
         assert_eq!(watch.observe(Some(b)), Some(b));
+    }
+
+    #[test]
+    fn observe_change_reports_enter_leave_and_folder_switch() {
+        let (a, b) = (GroupId::new(), GroupId::new());
+        let mut watch = EntryWatch::fresh();
+        assert_eq!(
+            watch.observe_change(Some(a)),
+            FolderTransition {
+                left: None,
+                entered: Some(a),
+            }
+        );
+        assert_eq!(
+            watch.observe_change(Some(a)),
+            FolderTransition {
+                left: None,
+                entered: None,
+            }
+        );
+        assert_eq!(
+            watch.observe_change(None),
+            FolderTransition {
+                left: Some(a),
+                entered: None,
+            }
+        );
+        assert_eq!(
+            watch.observe_change(Some(a)),
+            FolderTransition {
+                left: None,
+                entered: Some(a),
+            }
+        );
+        assert_eq!(
+            watch.observe_change(Some(b)),
+            FolderTransition {
+                left: Some(a),
+                entered: Some(b),
+            }
+        );
+    }
+
+    #[test]
+    fn baseline_and_at_track_initial_folder_without_spurious_entry() {
+        let (a, b) = (GroupId::new(), GroupId::new());
+        let mut baseline = EntryWatch::baseline();
+        assert_eq!(
+            baseline.observe_change(Some(a)),
+            FolderTransition {
+                left: None,
+                entered: None,
+            }
+        );
+        assert_eq!(
+            baseline.observe_change(None),
+            FolderTransition {
+                left: Some(a),
+                entered: None,
+            }
+        );
+
+        let mut at = EntryWatch::at(Some(a));
+        assert_eq!(
+            at.observe_change(None),
+            FolderTransition {
+                left: Some(a),
+                entered: None,
+            }
+        );
+        let mut at_switch = EntryWatch::at(Some(a));
+        assert_eq!(
+            at_switch.observe_change(Some(b)),
+            FolderTransition {
+                left: Some(a),
+                entered: Some(b),
+            }
+        );
     }
 
     /// The same remote path on two machines is two directories.

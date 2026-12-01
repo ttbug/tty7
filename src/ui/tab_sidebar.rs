@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use crate::core::config::Config;
 use crate::core::group_key::{
-    AutoKey, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names, pinned_names,
-    place,
+    AutoKey, EntryWatch, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names,
+    pinned_names, place,
 };
 use crate::terminal::git_status::GitStatusCache;
 use crate::ui::app::{TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
@@ -3277,6 +3277,11 @@ impl Tty7App {
             }
             group.folder = folder.map(|f| f.to_string_lossy().into_owned());
         });
+        for tab in &self.tabs {
+            if tab.group.get() == Some(id) {
+                tab.folder_watch.set(EntryWatch::baseline());
+            }
+        }
     }
 
     /// Ask for a folder for pinned group `id` with the system picker. Only
@@ -3333,6 +3338,7 @@ impl Tty7App {
             GroupKey::Auto(AutoKey::Repo(root)) => Some(root.clone()),
             GroupKey::Auto(AutoKey::SshHost(_)) => None,
         };
+        let has_folder = folder.is_some();
         match folder {
             Some(folder) => self.new_tab_at(folder, window, cx),
             None => self.new_tab(window, cx),
@@ -3340,12 +3346,34 @@ impl Tty7App {
         if self.tabs.len() == before {
             return;
         }
-        if let GroupKey::Pinned(id) = key
-            && let Some(tab) = self.tabs.get(self.active)
-        {
-            tab.group.set(Some(id));
-            self.save_session(cx);
+        self.seat_tab_in_group(self.active, key, has_folder, cx);
+    }
+
+    pub(crate) fn seat_tab_in_group(
+        &mut self,
+        index: usize,
+        key: GroupKey,
+        has_folder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        match key {
+            GroupKey::Pinned(id) => {
+                tab.group.set(Some(id));
+                if has_folder {
+                    tab.folder_watch.set(EntryWatch::at(Some(id)));
+                }
+            }
+            GroupKey::Auto(auto) => {
+                tab.group.set(None);
+                *tab.auto_group.borrow_mut() = Some(auto);
+                tab.folder_watch.set(EntryWatch::baseline());
+            }
         }
+        self.save_session(cx);
+        cx.notify();
     }
 
     /// Put the pinned groups in `order` — indices into the list as it stands.
@@ -3430,14 +3458,18 @@ impl Tty7App {
         self.edit_groups(cx, |groups| groups.toggle_folded(key));
     }
 
-    /// Rule 2: a tab whose cwd walks into a pinned folder joins that group.
+    /// Rule 2: a tab whose cwd walks into a pinned folder joins that group, and
+    /// a tab in a folder-backed pinned group whose cwd walks out of that folder
+    /// follows the new directory (another pinned folder, or back to auto
+    /// grouping).
     ///
     /// Run once per frame, before anything asks where a tab is drawn. Every
-    /// tab's [`EntryWatch`](crate::core::group_key::EntryWatch) is fed whether or not the tab is in a pinned group
-    /// — that is what lets a tab dragged out of a folder group while it is
-    /// still inside the folder stay out: the watch already knows it is
-    /// inside, so staying there is no entry. Only a tab not already kept in a
-    /// pinned group acts on an entry; a kept tab never leaves on its own.
+    /// tab's [`EntryWatch`](crate::core::group_key::EntryWatch) is fed whether
+    /// or not the tab is in a pinned group — that is what lets a tab dragged
+    /// out of a folder group while it is still inside the folder stay out, and
+    /// lets a tab placed in a folder group from outside stay put until it
+    /// enters and later leaves. Pure label groups (no folder) never leave on
+    /// their own.
     ///
     /// A tab is only looked at once its repo probe has answered. Before that
     /// the question "is it inside" has half an answer — the cwd without the
@@ -3483,14 +3515,20 @@ impl Tty7App {
             };
             let inside = self.sidebar_groups.folder_for(Some(cwd), home.as_deref());
             let mut watch = tab.folder_watch.get();
-            let entered = watch.observe(inside);
+            let transition = watch.observe_change(inside);
             tab.folder_watch.set(watch);
-            let kept = tab
-                .group
-                .get()
-                .is_some_and(|g| self.sidebar_groups.contains(g));
-            if let Some(id) = entered
-                && !kept
+            let current = tab.group.get().filter(|g| self.sidebar_groups.contains(*g));
+            if let Some(left) = transition.left
+                && current == Some(left)
+                && self
+                    .sidebar_groups
+                    .get(left)
+                    .is_some_and(|g| g.folder.is_some())
+            {
+                tab.group.set(transition.entered);
+                joined = true;
+            } else if let Some(id) = transition.entered
+                && current.is_none()
             {
                 tab.group.set(Some(id));
                 joined = true;
@@ -3613,6 +3651,7 @@ impl Tty7App {
         });
         SpawnPlace {
             group: kept.or(entered),
+            entered,
             auto: auto_key(None, cwd, known),
         }
     }
@@ -3741,6 +3780,7 @@ fn auto_header_menu(
 /// [`Tty7App::spawn_group`].
 pub(crate) struct SpawnPlace {
     group: Option<GroupId>,
+    entered: Option<GroupId>,
     auto: Option<Option<AutoKey>>,
 }
 
@@ -3758,6 +3798,9 @@ impl SpawnPlace {
     pub(crate) fn seat(&self, tab: &Tab) {
         if let Some(id) = self.group {
             tab.group.set(Some(id));
+            if self.entered == Some(id) {
+                tab.folder_watch.set(EntryWatch::at(Some(id)));
+            }
         }
         if let Some(auto) = &self.auto {
             *tab.auto_group.borrow_mut() = auto.clone();
@@ -5558,6 +5601,152 @@ mod fold_tests {
                     );
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn leaving_a_pinned_folder_follows_the_new_directory_or_target_folder(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+
+        app.update(&mut vcx, |app, cx| {
+            let alpha = folder(app, "/w/alpha", cx);
+            let beta = folder(app, "/w/beta", cx);
+
+            // Immediate `cd` right after spawning inside a pinned folder, before
+            // the first settled frame in `/w/alpha`.
+            let place = app.spawn_group(Some(Path::new("/w/alpha/sub")), cx);
+            place.seat(&app.tabs[1]);
+            assert_eq!(app.tabs[1].group.get(), Some(alpha));
+            plant_plain(app, 1, "/w/else", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[1].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[1], repo("/w/else"));
+
+            // Settled inside `/w/alpha`, then `cd` outside to a repo, into
+            // another pinned folder, and back across pinned folders.
+            plant_repo(app, 0, "/w/alpha/sub", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+
+            plant_repo(app, 0, "/w/gamma/src", "/w/gamma", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/gamma"));
+
+            plant_repo(app, 0, "/w/beta/src", "/w/beta", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(beta));
+
+            plant_repo(app, 0, "/w/alpha/src", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+            assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(alpha)));
+        });
+    }
+
+    #[gpui::test]
+    fn a_tab_in_a_label_group_stays_put_when_cding_out_of_a_pinned_folder(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        app.update(&mut vcx, |app, cx| {
+            let work = label(app, "work", cx);
+            folder(app, "/w/alpha", cx);
+            app.set_tab_group(0, Some(work), cx);
+            plant_repo(app, 0, "/w/alpha/sub", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(work));
+
+            plant_plain(app, 0, "/w/else", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(work));
+            assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(work)));
+        });
+    }
+
+    #[gpui::test]
+    fn a_tab_manually_placed_in_a_folder_group_from_outside_stays_until_it_enters_and_leaves(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        app.update(&mut vcx, |app, cx| {
+            let alpha = folder(app, "/w/alpha", cx);
+            plant_plain(app, 0, "/w/else", cx);
+            app.settle_sidebar_groups(cx);
+
+            app.set_tab_group(0, Some(alpha), cx);
+            app.settle_sidebar_groups(cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(
+                app.tabs[0].group.get(),
+                Some(alpha),
+                "a manually placed external tab is not kicked out before entering"
+            );
+
+            plant_repo(app, 0, "/w/alpha/sub", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+
+            plant_plain(app, 0, "/w/other", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/other"));
+        });
+    }
+
+    #[gpui::test]
+    fn clearing_a_pinned_groups_folder_keeps_existing_tabs_in_it_after_settling(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        app.update(&mut vcx, |app, cx| {
+            let alpha = folder(app, "/w/alpha", cx);
+            plant_repo(app, 0, "/w/alpha/sub", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+
+            app.set_group_folder(alpha, None, cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+
+            plant_plain(app, 0, "/w/else", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+        });
+    }
+
+    #[gpui::test]
+    fn seating_a_new_tab_in_an_auto_group_clears_inherited_pinned_group_and_follows_cd(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+
+        app.update(&mut vcx, |app, cx| {
+            let alpha = folder(app, "/w/alpha", cx);
+            app.set_tab_group(0, Some(alpha), cx);
+            app.active = 0;
+
+            let beta = PathBuf::from("/w/beta");
+            let place = app.spawn_group(Some(&beta), cx);
+            place.seat(&app.tabs[1]);
+            assert_eq!(
+                app.tabs[1].group.get(),
+                Some(alpha),
+                "spawn_group inherits the active tab's pinned group"
+            );
+
+            app.seat_tab_in_group(1, GroupKey::Auto(AutoKey::Repo(beta)), true, cx);
+            assert_eq!(app.tabs[1].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[1], repo("/w/beta"));
+
+            plant_plain(app, 1, "/w/beta", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.sidebar_group_keys(cx)[1], repo("/w/beta"));
+
+            plant_plain(app, 1, "/w/gamma", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.sidebar_group_keys(cx)[1], repo("/w/gamma"));
         });
     }
 }
