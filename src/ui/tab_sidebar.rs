@@ -763,7 +763,7 @@ impl Tty7App {
         // Measure with the same interface scale used to paint the header.
         let header_size = rem * HEADER_REM;
         let header_name_size = rem * HEADER_NAME_REM;
-        let tree_ink = cx.theme().muted_foreground.opacity(0.32);
+        let tree_ink = cx.theme().muted_foreground.opacity(0.24);
         // The git lines and the group header paint with `tabular()` figures,
         // which set a `1` as wide as an `8`; measuring them proportionally
         // came out a few pixels short on counts like `+1565 −124`, and the
@@ -780,9 +780,10 @@ impl Tty7App {
         // them, so they take its caption ink; the hover card, which is where
         // someone goes to read them, keeps the resting green and red.
         let rail_fill: gpui::Hsla = gpui::rgb(sf.base).into();
-        let card_bg = rail_fill.blend(cx.theme().foreground.opacity(0.025));
-        let card_header_bg = rail_fill.blend(cx.theme().foreground.opacity(0.05));
-        let card_border = cx.theme().sidebar_border;
+        // Tint the rail without covering its window material. Keep text opaque.
+        let card_bg = cx.theme().foreground.opacity(0.025);
+        let card_header_bg = cx.theme().foreground.opacity(0.035);
+        let card_border = cx.theme().sidebar_border.opacity(0.6);
         let count_ink = cx.theme().muted_foreground;
         let added_ink = crate::ui::presets::resting_ink(
             cx.theme().success,
@@ -920,6 +921,7 @@ impl Tty7App {
             }
             let section = &sections[group_ix];
             let group_key = section.key.clone();
+            let active_group = section.tabs.contains(&active);
             // Only a group that draws a header can be folded — there is
             // nothing to click otherwise, and the one headerless section (the
             // list below the pinned groups, when nothing else is there) must
@@ -1582,25 +1584,18 @@ impl Tty7App {
                     .rounded(crate::ui::rounding::ROW_RADIUS)
                     .border_1()
                     .when(is_active, |s| {
-                        let selected: gpui::Hsla = gpui::rgb(sf.selected).into();
-                        s.border_color(cx.theme().accent.opacity(0.45))
+                        s.border_color(cx.theme().accent.opacity(0.32))
                             .bg(linear_gradient(
                                 90.,
-                                linear_color_stop(
-                                    selected.blend(cx.theme().accent.opacity(0.14)),
-                                    0.,
-                                ),
-                                linear_color_stop(
-                                    selected.blend(cx.theme().accent.opacity(0.05)),
-                                    1.,
-                                ),
+                                linear_color_stop(cx.theme().accent.opacity(0.12), 0.),
+                                linear_color_stop(cx.theme().accent.opacity(0.05), 1.),
                             ))
                             .text_color(gpui::rgb(sf.text_selected))
                     })
                     .when(!is_active, |s| {
                         s.border_color(gpui::transparent_black())
                             .text_color(gpui::rgb(sf.text_resting))
-                            .hover(|s| s.bg(gpui::rgb(sf.hover).opacity(0.7)))
+                            .hover(|s| s.bg(cx.theme().foreground.opacity(0.04)))
                     })
                     // Faded as well as marked, the way the strip's chip is: the
                     // tabs holding nothing should be the quiet ones in the column.
@@ -1868,8 +1863,8 @@ impl Tty7App {
                 let label = elide_label(&ts, &header_font, header_name_size, &name, name_avail);
                 let name_w = measure_text(&ts, &header_font, header_name_size, &label);
                 let hover_group = SharedString::from(format!("sidebar-group-{group_ix}"));
-                let header_fill = if pinned {
-                    card_header_bg.blend(cx.theme().accent.opacity(0.05))
+                let header_fill = if active_group {
+                    cx.theme().accent.opacity(0.06)
                 } else {
                     card_header_bg
                 };
@@ -1913,7 +1908,7 @@ impl Tty7App {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .bg(cx.theme().muted_foreground.opacity(0.10))
+                                        .bg(cx.theme().muted_foreground.opacity(0.05))
                                         .border_1()
                                         .border_color(card_border.opacity(0.75))
                                         .text_color(cx.theme().muted_foreground)
@@ -1960,10 +1955,11 @@ impl Tty7App {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .bg(cx.theme().accent.opacity(0.18))
+                                        .bg(cx.theme().accent.opacity(0.08))
                                         .border_1()
-                                        .border_color(cx.theme().accent.opacity(0.4))
+                                        .border_color(cx.theme().accent.opacity(0.25))
                                         .text_color(cx.theme().accent)
+                                        .hover(|s| s.bg(cx.theme().accent.opacity(0.16)))
                                         .child(
                                             Icon::empty().path(PIN_MARK).size(px(PIN_MARK_SIZE)),
                                         ),
@@ -2007,7 +2003,7 @@ impl Tty7App {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .bg(cx.theme().muted_foreground.opacity(0.10))
+                                            .bg(cx.theme().muted_foreground.opacity(0.05))
                                             .border_1()
                                             .border_color(card_border.opacity(0.75))
                                             .text_color(cx.theme().muted_foreground)
@@ -2135,7 +2131,7 @@ impl Tty7App {
                         let branch_ink = crate::ui::presets::resting_ink(
                             cx.theme().danger,
                             cx.theme().foreground,
-                            header_fill,
+                            rail_fill.blend(card_bg).blend(header_fill),
                         );
                         let line = h_flex()
                             .id(("sidebar-group-git", group_ix))
@@ -2203,14 +2199,14 @@ impl Tty7App {
                     .pl(px(tree_left + 12.))
                     .pr(px(10.))
                     .border_b_1()
-                    .border_color(card_border.opacity(0.45))
+                    .border_color(card_border.opacity(0.35))
                     .text_size(px(11.))
                     .text_color(cx.theme().muted_foreground)
                     .font_features(tabular())
                     .when_some(group_git_click.clone(), |row, (ix, host, cwd)| {
                         row.cursor_pointer()
                             .hover(|s| {
-                                s.bg(gpui::rgb(sf.hover).opacity(0.55))
+                                s.bg(cx.theme().foreground.opacity(0.035))
                                     .text_color(cx.theme().foreground)
                             })
                             .on_mouse_down(
@@ -2324,7 +2320,11 @@ impl Tty7App {
                 .when(is_card, |b| {
                     b.rounded(crate::ui::rounding::CARD_RADIUS)
                         .border_1()
-                        .border_color(card_border)
+                        .border_color(if active_group {
+                            cx.theme().accent.opacity(0.28)
+                        } else {
+                            card_border
+                        })
                         .bg(card_bg)
                         .overflow_hidden()
                 })
@@ -2342,6 +2342,18 @@ impl Tty7App {
                 .children(header)
                 .children(files_row)
                 .children(rows_body)
+                .when(is_card && active_group, |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(9.))
+                            .w(px(3.))
+                            .h(px(16.))
+                            .rounded_r(px(2.))
+                            .bg(cx.theme().accent.opacity(0.6)),
+                    )
+                })
                 .child(
                     canvas(
                         {
