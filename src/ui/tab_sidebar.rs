@@ -4,7 +4,7 @@ use gpui::{
     Stateful, Window, canvas, deferred, div, ease_out_quint, linear_color_stop, linear_gradient,
     prelude::*, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent};
 use gpui_component::menu::{ContextMenu, ContextMenuExt as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -58,6 +58,7 @@ const GROUP_GAP: f32 = 10.;
 
 /// A group card heading's line.
 const HEADER_HEIGHT: f32 = 34.;
+const ACTIVE_BAR_HEIGHT: f32 = 16.;
 
 /// The group heading's line: 12px at the default size.
 const HEADER_REM: f32 = 12. / 16.;
@@ -419,7 +420,7 @@ mod row_metrics {
     /// Width of one header trailing action target.
     pub(super) const HEADER_ACTION: f32 = crate::ui::tab_strip::MIN_TARGET;
 
-    /// What a row can spend on text, before the badge is taken out.
+    /// What a row can spend on text, before trailing controls are taken out.
     pub(super) const fn text_budget(width: f32) -> f32 {
         width
             - BORDER
@@ -783,7 +784,8 @@ impl Tty7App {
         // Tint the rail without covering its window material. Keep text opaque.
         let card_bg = cx.theme().foreground.opacity(0.025);
         let card_header_bg = cx.theme().foreground.opacity(0.035);
-        let card_border = cx.theme().sidebar_border.opacity(0.6);
+        let divider = cx.theme().sidebar_border;
+        let card_border = divider.opacity(0.65);
         let count_ink = cx.theme().muted_foreground;
         let added_ink = crate::ui::presets::resting_ink(
             cx.theme().success,
@@ -1004,10 +1006,10 @@ impl Tty7App {
                 let agent_status = tab.agent_status(cx);
                 let agent_unread = tab.agent_unread_count(cx);
                 let git_cwd = git_click(tab, window, cx);
-                let badge_extra = if show_badges && badge_pos < 9 {
+                let trailing_extra = if show_badges && badge_pos < 9 {
                     row_metrics::BADGE + row_metrics::GAP
                 } else {
-                    0.
+                    crate::ui::tab_strip::MIN_TARGET + row_metrics::GAP
                 };
                 let zoomed = self.tab_is_zoomed(i);
                 let zoom_extra = if zoomed {
@@ -1035,7 +1037,7 @@ impl Tty7App {
                 // Elision is measured against this budget so the label and
                 // branch never wrap or overflow into CSS truncation.
                 let label_avail =
-                    (row_metrics::text_budget(width) - badge_extra - zoom_extra - status_extra)
+                    (row_metrics::text_budget(width) - trailing_extra - zoom_extra - status_extra)
                         .max(48.);
                 let title_size = 0.875 * rem;
                 let meta_size = META_REM * rem;
@@ -1699,53 +1701,42 @@ impl Tty7App {
                         )
                     })
                     .when(!(show_badges && badge_pos < 9), |row| {
-                        let backing: gpui::Hsla = if is_active {
-                            gpui::rgb(sf.selected).into()
-                        } else {
-                            gpui::rgb(sf.hover).into()
-                        };
-                        let mut fade_from = backing;
-                        fade_from.a = 0.;
                         row.child(
-                            // The row's full height, not the button's: on a
-                            // two-line row the diff count sits under the
-                            // button's band, and a band-high backing left the
-                            // bottom of "+2" showing beneath the ×.
+                            // Reserve a slot instead of masking text with an opaque fill.
                             h_flex()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right(px(6.))
+                                .debug_selector(move || format!("sidebar-close-{i}"))
+                                .flex_shrink_0()
+                                .w(px(crate::ui::tab_strip::MIN_TARGET))
                                 .opacity(0.)
                                 .group_hover(SharedString::from(format!("tab-row-{i}")), |s| {
                                     s.opacity(1.)
                                 })
-                                .child(div().w(px(10.)).h_full().bg(linear_gradient(
-                                    90.,
-                                    linear_color_stop(fade_from, 0.),
-                                    linear_color_stop(backing, 1.),
-                                )))
                                 .child(
-                                    div().h_full().flex().items_center().bg(backing).child(
-                                        crate::ui::tab_strip::hit_target(
-                                            Button::new(("sidebar-close", i))
-                                                .icon(IconName::Close)
-                                                .ghost()
-                                                .xsmall(),
-                                        )
-                                        .tooltip(t(L10nKey::TabContextCloseTab))
-                                        // Held here, because the row behind it
-                                        // switches tabs on the release too:
-                                        // without this the same click closes
-                                        // tab `i` and then activates whichever
-                                        // tab slid into its place.
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.close_tab(i, window, cx);
-                                            }),
-                                        ),
-                                    ),
+                                    crate::ui::tab_strip::hit_target(
+                                        Button::new(("sidebar-close", i))
+                                            .icon(IconName::Close)
+                                            .custom(
+                                                ButtonCustomVariant::new(cx)
+                                                    .color(
+                                                        cx.theme().muted_foreground.opacity(0.05),
+                                                    )
+                                                    .hover(cx.theme().foreground.opacity(0.08))
+                                                    .active(cx.theme().foreground.opacity(0.12)),
+                                            )
+                                            .xsmall(),
+                                    )
+                                    .tooltip(t(L10nKey::TabContextCloseTab))
+                                    // Held here, because the row behind it
+                                    // switches tabs on the release too:
+                                    // without this the same click closes
+                                    // tab `i` and then activates whichever
+                                    // tab slid into its place.
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(i, window, cx);
+                                        },
+                                    )),
                                 ),
                         )
                     });
@@ -1910,7 +1901,7 @@ impl Tty7App {
                                         .justify_center()
                                         .bg(cx.theme().muted_foreground.opacity(0.05))
                                         .border_1()
-                                        .border_color(card_border.opacity(0.75))
+                                        .border_color(divider.opacity(0.55))
                                         .text_color(cx.theme().muted_foreground)
                                         .hover(|s| {
                                             s.bg(cx.theme().muted_foreground.opacity(0.18))
@@ -2005,7 +1996,7 @@ impl Tty7App {
                                             .justify_center()
                                             .bg(cx.theme().muted_foreground.opacity(0.05))
                                             .border_1()
-                                            .border_color(card_border.opacity(0.75))
+                                            .border_color(divider.opacity(0.55))
                                             .text_color(cx.theme().muted_foreground)
                                             .hover(|s| {
                                                 s.bg(cx.theme().accent.opacity(0.16))
@@ -2035,7 +2026,7 @@ impl Tty7App {
                     .bg(header_fill)
                     .when(
                         !folded && (row_count > 0 || pinned || show_files_row),
-                        |bar| bar.border_b_1().border_color(card_border.opacity(0.75)),
+                        |bar| bar.border_b_1().border_color(divider.opacity(0.55)),
                     )
                     .text_size(px(header_size))
                     .text_color(cx.theme().muted_foreground)
@@ -2199,7 +2190,7 @@ impl Tty7App {
                     .pl(px(tree_left + 12.))
                     .pr(px(10.))
                     .border_b_1()
-                    .border_color(card_border.opacity(0.35))
+                    .border_color(divider.opacity(0.35))
                     .text_size(px(11.))
                     .text_color(cx.theme().muted_foreground)
                     .font_features(tabular())
@@ -2287,7 +2278,7 @@ impl Tty7App {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .hover(|s| {
-                            s.bg(gpui::rgb(sf.hover))
+                            s.bg(cx.theme().foreground.opacity(0.04))
                                 .text_color(cx.theme().sidebar_foreground)
                         })
                         .child(
@@ -2345,11 +2336,12 @@ impl Tty7App {
                 .when(is_card && active_group, |b| {
                     b.child(
                         div()
+                            .debug_selector(move || format!("sidebar-active-group-{group_ix}"))
                             .absolute()
                             .left_0()
-                            .top(px(9.))
+                            .top(px((HEADER_HEIGHT - ACTIVE_BAR_HEIGHT) / 2.))
                             .w(px(3.))
-                            .h(px(16.))
+                            .h(px(ACTIVE_BAR_HEIGHT))
                             .rounded_r(px(2.))
                             .bg(cx.theme().accent.opacity(0.6)),
                     )
@@ -4104,6 +4096,84 @@ mod fold_tests {
     /// being dropped into a group that is shut.
     fn drawn(app: &Tty7App, i: usize) -> bool {
         app.sidebar_slots.borrow()[i].size.height > px(0.)
+    }
+
+    #[gpui::test]
+    fn active_project_mark_survives_folding_and_filtering(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 3);
+        let alpha = GroupKey::Auto(AutoKey::Repo(PathBuf::from("/w/alpha")));
+        app.update(&mut vcx, |app, cx| {
+            for i in 0..2 {
+                *app.tabs[i].auto_group.borrow_mut() = alpha.auto().cloned();
+            }
+            app.tabs[0].name = Some("active-only".into());
+            app.tabs[1].name = Some("sibling-only".into());
+            app.active = 0;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sidebar-active-group-0").is_some());
+
+        app.update(&mut vcx, |app, cx| {
+            app.toggle_sidebar_group(Some(&alpha), cx)
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sidebar-active-group-0").is_some());
+        app.update(&mut vcx, |app, _| assert!(!drawn(app, 0)));
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.sidebar_search.update(cx, |state, cx| {
+                state.set_value("sibling-only", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sidebar-active-group-0").is_some());
+        app.update(&mut vcx, |app, cx| {
+            assert!(!drawn(app, 0));
+            assert!(drawn(app, 1));
+            app.active = 2;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sidebar-active-group-0").is_none());
+    }
+
+    #[gpui::test]
+    fn hover_close_has_its_own_slot_and_closes_only_its_row(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        app.update(&mut vcx, |app, cx| {
+            for tab in &mut app.tabs {
+                tab.name =
+                    Some("A long session title that must stay clear of the close button".into());
+            }
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        for (heading_selector, close_selector) in [
+            ("sidebar-session-heading-0", "sidebar-close-0"),
+            ("sidebar-session-heading-1", "sidebar-close-1"),
+        ] {
+            let heading = vcx.debug_bounds(heading_selector).unwrap();
+            let close = vcx.debug_bounds(close_selector).unwrap();
+            assert!(
+                heading.right() <= close.left(),
+                "the button must never cover text"
+            );
+            assert!(close.size.width >= px(crate::ui::tab_strip::MIN_TARGET));
+            vcx.simulate_mouse_move(close.center(), None, gpui::Modifiers::none());
+            vcx.run_until_parked();
+            let hovered = vcx.debug_bounds(close_selector).unwrap();
+            assert_eq!(close, hovered, "hover must not shift the row layout");
+        }
+        let close = vcx.debug_bounds("sidebar-close-1").unwrap();
+        let kept = app.update(&mut vcx, |app, _| app.tabs[0].tree_id.get());
+        vcx.simulate_click(close.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(app.tabs[0].tree_id.get(), kept);
+            assert_eq!(app.active, 0);
+        });
     }
 
     #[gpui::test]
