@@ -464,11 +464,10 @@ fn header_name_avail(avail: f32, git_want: Option<f32>) -> f32 {
     }
 }
 
-fn agent_task_summary(
+pub(crate) fn agent_task_summary(
     view: &crate::ui::machine_mirror::TabView,
     title: Option<String>,
     session_title: Option<&str>,
-    home: Option<&Path>,
 ) -> Option<String> {
     use crate::ui::machine_mirror::TabLabel;
 
@@ -482,16 +481,10 @@ fn agent_task_summary(
         return session_title
             .filter(|title| !title.trim().is_empty())
             .map(|title| title.trim().to_string())
-            .or_else(|| {
-                view.cwd
-                    .as_deref()
-                    .map(|cwd| abbreviate_home(cwd, home).into_owned())
-            });
+            .or_else(|| Some(t(L10nKey::SessionNewTitle).to_string()));
     }
     if matches!(view.label(), TabLabel::Agent(_)) {
-        view.cwd
-            .as_deref()
-            .map(|cwd| abbreviate_home(cwd, home).into_owned())
+        Some(t(L10nKey::SessionNewTitle).to_string())
     } else {
         title
     }
@@ -1069,11 +1062,11 @@ impl Tty7App {
                 // else — and so the card has to be able to spell it back out.
                 let raw_title = self.full_tab_label(tab, Some(window), cx);
                 let raw_title = if agent.is_some() {
-                    let (view, home) = tab.label_view(Some(window), cx);
+                    let (view, _) = tab.label_view(Some(window), cx);
                     let session_title = tab
                         .title_leaf(Some(window), cx)
                         .and_then(|leaf| leaf.read(cx).agent_title().map(str::to_string));
-                    agent_task_summary(&view, raw_title, session_title.as_deref(), home.as_deref())
+                    agent_task_summary(&view, raw_title, session_title.as_deref())
                 } else {
                     raw_title
                 };
@@ -1932,7 +1925,7 @@ impl Tty7App {
                                 ),
                         )
                     })
-                    .when(pinned, |bar| {
+                    .when_some(pinned_id, |bar, id| {
                         let tip = if pinned_folder.is_some() {
                             L10nKey::SidebarPinnedFolderMark
                         } else {
@@ -1946,9 +1939,20 @@ impl Tty7App {
                                 .items_center()
                                 .justify_center()
                                 .size(px(row_metrics::HEADER_ACTION))
+                                .cursor_pointer()
                                 .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(t(tip)).build(window, cx)
+                                    gpui_component::tooltip::Tooltip::new(format!(
+                                        "{} · {}",
+                                        t(tip),
+                                        t(L10nKey::SidebarUnpinGroup),
+                                    ))
+                                    .build(window, cx)
                                 })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_group(id, cx);
+                                }))
                                 .child(
                                     div()
                                         .size(px(20.))
@@ -4843,15 +4847,14 @@ mod fold_tests {
         });
     }
 
-    /// The pin on a folder group's header is a mark, not a button. It used to
-    /// unpin on one click, with no undo, and it looks like status; a stray
-    /// click scattered the folder's tabs back into auto groups. Unpinning
-    /// lives in the header's menu now.
+    /// Clicking a pinned folder's pin returns its tabs to auto grouping,
+    /// without closing them or folding the resulting auto group.
     #[gpui::test]
-    fn clicking_a_folder_groups_pin_keeps_it_pinned(cx: &mut TestAppContext) {
+    fn clicking_a_folder_groups_pin_unpins_without_closing_or_folding(cx: &mut TestAppContext) {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
 
         let kept = app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 0, "/w/kept/src", "/w/kept", cx);
             let kept = folder(app, "/w/kept", cx);
             app.set_tab_group(0, Some(kept), cx);
             cx.notify();
@@ -4867,15 +4870,49 @@ mod fold_tests {
 
         app.update(&mut vcx, |app, cx| {
             assert!(
-                app.sidebar_groups.pinned.iter().any(|g| g.id == kept),
-                "a click on the pin did not unpin the group"
+                !app.sidebar_groups.pinned.iter().any(|g| g.id == kept),
+                "clicking the pin unpins the group"
             );
-            assert_eq!(
-                app.tabs[0].group.get(),
-                Some(kept),
-                "and the tab is still kept"
+            assert_eq!(app.tabs.len(), 1, "the session is not closed");
+            assert_eq!(app.tabs[0].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/kept"));
+            assert!(
+                app.sidebar_groups.auto_collapsed.is_empty(),
+                "the pin click does not fold the group"
             );
-            assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(kept)));
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_a_groups_pin_twice_returns_to_auto_grouping(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 0, "/w/kept", "/w/kept", cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let pin = vcx
+            .debug_bounds("sidebar-group-pin-0")
+            .expect("auto group pin");
+        vcx.simulate_click(pin.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.sidebar_groups.pinned.len(), 1);
+            assert!(!app.sidebar_groups.pinned[0].collapsed);
+        });
+
+        let pin = vcx
+            .debug_bounds("sidebar-group-pin-mark")
+            .expect("pinned group pin");
+        vcx.simulate_click(pin.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.sidebar_groups.pinned.is_empty());
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(app.tabs[0].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/kept"));
+            assert!(app.sidebar_groups.auto_collapsed.is_empty());
         });
     }
 
@@ -5572,13 +5609,8 @@ mod tests {
             panes: 1,
         };
         assert_eq!(
-            agent_task_summary(
-                &view,
-                view.osc_title.clone(),
-                None,
-                Some(Path::new("/home/test"))
-            ),
-            Some("~/project".into()),
+            agent_task_summary(&view, view.osc_title.clone(), None),
+            Some(t(L10nKey::SessionNewTitle).into()),
         );
     }
 
@@ -5599,39 +5631,24 @@ mod tests {
             panes: 1,
         };
         assert_eq!(
-            agent_task_summary(
-                &view,
-                Some("Codex".into()),
-                None,
-                Some(Path::new("/home/test"))
-            ),
-            Some("~/project".into()),
+            agent_task_summary(&view, Some("Codex".into()), None),
+            Some(t(L10nKey::SessionNewTitle).into()),
         );
         view.cwd = None;
         assert_eq!(
-            agent_task_summary(&view, Some("Codex".into()), None, None),
-            None
+            agent_task_summary(&view, Some("Codex".into()), None),
+            Some(t(L10nKey::SessionNewTitle).into())
         );
 
         view.osc_title = Some("Fix sidebar layout".into());
         assert_eq!(
-            agent_task_summary(
-                &view,
-                view.osc_title.clone(),
-                Some("Generated task name"),
-                None
-            ),
+            agent_task_summary(&view, view.osc_title.clone(), Some("Generated task name")),
             Some("Generated task name".into()),
         );
         // An explicit name remains a task title even when it names the agent.
         view.name = Some("Codex".into());
         assert_eq!(
-            agent_task_summary(
-                &view,
-                Some("Codex".into()),
-                Some("Generated task name"),
-                None
-            ),
+            agent_task_summary(&view, Some("Codex".into()), Some("Generated task name")),
             Some("Codex".into()),
         );
     }
@@ -5650,20 +5667,34 @@ mod tests {
             live: true,
             panes: 1,
         };
-        for agent in [CLIAgent::Codex, CLIAgent::Claude, CLIAgent::OpenCode] {
+        for agent in [
+            CLIAgent::Codex,
+            CLIAgent::Claude,
+            CLIAgent::OpenCode,
+            CLIAgent::Antigravity,
+        ] {
             view.agent = Some(agent);
+            view.osc_title = Some(
+                if agent == CLIAgent::Antigravity {
+                    "agy"
+                } else {
+                    "agent status"
+                }
+                .into(),
+            );
             assert_eq!(
-                agent_task_summary(&view, view.osc_title.clone(), Some("Fix login"), None),
+                agent_task_summary(&view, view.osc_title.clone(), Some("Fix login")),
                 Some("Fix login".into()),
             );
             assert_eq!(
-                agent_task_summary(&view, view.osc_title.clone(), Some("  "), None),
-                Some("/repo".into()),
+                agent_task_summary(&view, view.osc_title.clone(), Some("  ")),
+                Some(t(L10nKey::SessionNewTitle).into()),
             );
         }
+        view.osc_title = Some("agent status".into());
         view.agent = Some(CLIAgent::CommandCode);
         assert_eq!(
-            agent_task_summary(&view, view.osc_title.clone(), None, None),
+            agent_task_summary(&view, view.osc_title.clone(), None),
             Some("agent status".into()),
         );
     }

@@ -9,7 +9,7 @@ use gpui_component::kbd::Kbd;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Side, Sizable as _, h_flex,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Side, Sizable as _, h_flex, v_flex,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -19,7 +19,7 @@ use crate::core::actions::{
     SelectWorkspace2, SelectWorkspace3, SelectWorkspace4, SelectWorkspace5, SelectWorkspace6,
     SelectWorkspace7, SelectWorkspace8, SelectWorkspace9, SplitDown, SplitRight,
 };
-use crate::core::cli_agent::CLIAgent;
+use crate::core::cli_agent::{AgentStatus, CLIAgent};
 use crate::core::config::{Config, RightPanelTab};
 use crate::core::shells::DetectedShell;
 use crate::daemon::protocol::ShellSpec;
@@ -776,94 +776,106 @@ const MENU_SHELLS: usize = 3;
 /// lead the way shells' default does. Everything else is one row away.
 const MENU_AGENTS: usize = 3;
 
-/// The Search Everywhere button in the middle of the title bar: the width of
-/// a field that reads as one, and the 28px of the rail's own search.
-const TITLEBAR_SEARCH_W: f32 = 360.;
-const TITLEBAR_SEARCH_H: f32 = 28.;
+const TOPBAR_MODEL_MIN_W: f32 = 460.;
+const TOPBAR_LOCAL_ENV_MIN_W: f32 = 540.;
+const TOPBAR_REMOTE_ENV_MIN_W: f32 = 420.;
 
-/// Air between the search box and the nearest chrome tile when the bar is too
-/// narrow for the box to sit at its full width.
-const TITLEBAR_SEARCH_CLEAR_GAP: f32 = 8.;
-
-/// Where the title-bar search box is centred, as offsets from the tab strip it
-/// is drawn inside.
+/// Responsive visibility of secondary chips in the top workbench bar.
 ///
-/// The strip does not start at the terminal column's left edge. The title bar
-/// leaves a lead before it — `TRAFFIC_LIGHTS_LEAD` on macOS, for the traffic lights, whether or
-/// not the rail is standing in front of them, plus the bar's own inset in
-/// fullscreen; 12 elsewhere — and a box centred on the strip was centred that
-/// much too far right by half: 40pt on macOS then, which is plainly visible with
-/// the rail collapsed and the box standing alone in an empty bar (#1033).
-/// So the band reaches back over the lead, and its left edge is the column's.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SearchBand {
-    /// `left` for the band, against the strip's left edge: the lead, negated.
-    pub(crate) left: f32,
-    /// `right` for the band, against the strip's right edge.
-    pub(crate) right: f32,
-    /// How much of *each* end of the band the box keeps clear of, so that in
-    /// a narrow bar it shrinks rather than slides under the chrome tiles. The
-    /// same at both ends, because a box clear of only one is no longer
-    /// centred.
-    pub(crate) clear: f32,
+/// The agent icon and session title stay visible at every width; the remote
+/// SSH host pill survives narrower widths than local branch/model pills to help
+/// prevent running commands on the wrong machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TopBarVisibility {
+    pub(crate) show_model: bool,
+    pub(crate) show_env: bool,
 }
 
-/// [`SearchBand`] for a strip that starts `lead` in from the terminal column's
-/// left edge.
-///
-/// `docked_right` is what is docked to the right of the terminal — the detail
-/// panel and a document column. Off macOS the bar spans those too, so the band
-/// stops at the terminal column: the strip already stops short of the window
-/// controls, so they come off the columns' share. On macOS the bar is inside
-/// the terminal column already and the strip runs to its end.
-///
-/// `leading_w` is the collapsed rail's group at the strip's left end, measured
-/// from the strip's left edge; `trailing_w` the chrome tiles at the band's
-/// right end, when they are there rather than off over a docked column.
-pub(crate) fn search_band(
-    macos: bool,
-    lead: f32,
-    docked_right: f32,
-    controls_w: f32,
-    leading_w: Option<f32>,
-    trailing_w: Option<f32>,
-) -> SearchBand {
-    let right = match !macos && docked_right > 0. {
-        true => (docked_right - controls_w).max(0.),
-        false => 0.,
+pub(crate) fn top_bar_visibility(avail_w: f32, env_is_remote: bool) -> TopBarVisibility {
+    let env_min = if env_is_remote {
+        TOPBAR_REMOTE_ENV_MIN_W
+    } else {
+        TOPBAR_LOCAL_ENV_MIN_W
     };
-    let leading = leading_w.map_or(0., |w| lead + w + TITLEBAR_SEARCH_CLEAR_GAP);
-    let trailing = trailing_w.map_or(0., |w| w + TITLEBAR_SEARCH_CLEAR_GAP);
-    SearchBand {
-        left: -lead,
-        right,
-        clear: leading.max(trailing),
+    TopBarVisibility {
+        show_model: avail_w >= TOPBAR_MODEL_MIN_W,
+        show_env: avail_w >= env_min,
     }
 }
 
-/// How far the title bar's lead reaches before the tab strip starts: the room
-/// we have `TitleBar` leave for the traffic lights on macOS, and the bar's own inset
-/// that gpui-component adds to it in fullscreen, where the lights are gone but
-/// the room is not; `TITLE_BAR_LEAD` elsewhere, in both of the rows the strip
-/// can sit in.
-fn title_bar_strip_lead(fullscreen: bool, rem: f32) -> f32 {
-    match cfg!(target_os = "macos") && fullscreen {
-        // `pl_3` on the bar inside `TitleBar`.
-        true => crate::ui::app::TITLE_BAR_LEAD + 0.75 * rem,
-        false => crate::ui::app::TITLE_BAR_LEAD,
-    }
+/// Counts of background agent panes currently waiting on user input or with
+/// unread completed turns across open windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TopBarAttention {
+    pub(crate) waiting: usize,
+    pub(crate) unread_done: usize,
 }
 
-/// How wide the collapsed rail's group at the start of the strip is: the
-/// window mark where there is one, then New Tab and Show Sidebar. Mirrors the
-/// `left_group` built in `tab_strip`, `ml` included.
-fn collapsed_rail_group_w() -> f32 {
-    use crate::ui::app::{CONTENT_INSET, TILE_SIZE, WINDOW_MARK_SIZE, tile_trailing_inset};
-    let mark = match cfg!(target_os = "macos") {
-        true => 0.,
-        false => (CONTENT_INSET - tile_trailing_inset()) + WINDOW_MARK_SIZE + 4. + 2.,
-    };
-    crate::ui::app::title_bar_hug_offset() + mark + TILE_SIZE + 2. + TILE_SIZE
+pub(crate) fn attention_summary(rows: &[crate::ui::tray::AgentRow]) -> Option<TopBarAttention> {
+    let mut waiting = 0usize;
+    let mut unread_done = 0usize;
+    for row in rows {
+        match row.status {
+            AgentStatus::Waiting => waiting += 1,
+            AgentStatus::Done if row.unread => unread_done += 1,
+            _ => {}
+        }
+    }
+    (waiting > 0 || unread_done > 0).then_some(TopBarAttention {
+        waiting,
+        unread_done,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TopBarEnv {
+    Remote(String),
+    Branch {
+        name: String,
+        added: u32,
+        removed: u32,
+    },
+}
+
+pub(crate) fn format_effort_badge(effort: &str) -> Option<String> {
+    let trimmed = effort.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_ascii_uppercase())
+}
+
+fn resolve_top_bar_env(view: &crate::terminal::view::TerminalView, cx: &App) -> Option<TopBarEnv> {
+    if let Some(spec) = view.ssh_spec() {
+        let cfg = cx.global::<Config>();
+        let named = spec
+            .profile_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .and_then(|id| cfg.ssh_profiles.iter().find(|p| p.id == id))
+            .map(|p| p.name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let label = named.unwrap_or_else(|| {
+            if !spec.user.is_empty() {
+                format!("{}@{}", spec.user, spec.host)
+            } else {
+                spec.host.clone()
+            }
+        });
+        return (!label.is_empty()).then_some(TopBarEnv::Remote(label));
+    }
+    if let Some(remote) = view.remote_context() {
+        let target = remote.target.trim();
+        if !target.is_empty() {
+            return Some(TopBarEnv::Remote(target.to_string()));
+        }
+    }
+    view.git_status(cx).and_then(|git| {
+        let name = git.branch.trim();
+        (!name.is_empty()).then(|| TopBarEnv::Branch {
+            name: name.to_string(),
+            added: git.added,
+            removed: git.removed,
+        })
+    })
 }
 
 /// How wide the New Tab menu is allowed to get.
@@ -1798,13 +1810,10 @@ impl Tty7App {
         label_of(&view, index, home.as_deref())
     }
 
-    /// The same ladder as [`tab_label`](Self::tab_label), left whole: a path
-    /// is only abbreviated under the home and stripped of its `user@host:`,
-    /// never cut down to its last segments. For the surfaces with room to
-    /// spare — the rail's rows and the centred title — where only the width
-    /// they have may decide what gets elided, not a segment count picked for
-    /// the chips. `None` when there is nothing to say and the caller should
-    /// fall back to its own placeholder.
+    /// The full session title for the sidebar and top bar. A directory standing
+    /// in for a missing title reads "New session"; explicit names and program
+    /// titles stay intact. The available width decides what gets elided,
+    /// rather than the segment count used for the tab chips.
     pub(crate) fn full_tab_label(
         &self,
         tab: &Tab,
@@ -1818,13 +1827,24 @@ impl Tty7App {
         }
         let (view, home) = tab.label_view(window, cx);
         let raw = match view.label() {
-            TabLabel::Osc(title) | TabLabel::Cwd(title) => {
-                abbreviate_home(strip_host_prefix(title.trim()), home.as_deref()).into_owned()
+            TabLabel::Osc(title) => {
+                let title = abbreviate_home(strip_host_prefix(title.trim()), home.as_deref());
+                if view
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| title == abbreviate_home(cwd, home.as_deref()))
+                {
+                    t(L10nKey::SessionNewTitle).to_string()
+                } else {
+                    title.into_owned()
+                }
             }
+            TabLabel::Cwd(_) | TabLabel::Unknown => t(L10nKey::SessionNewTitle).to_string(),
             TabLabel::Agent(agent) => agent.display_name().to_string(),
             TabLabel::Named(name) => name.to_string(),
-            TabLabel::Process(title) => title.to_string(),
-            TabLabel::Unknown => String::new(),
+            TabLabel::Process(title) => crate::terminal::view::stated_title(title)
+                .unwrap_or_else(|| t(L10nKey::SessionNewTitle))
+                .to_string(),
         };
         (!raw.trim().is_empty()).then_some(raw)
     }
@@ -2685,94 +2705,494 @@ impl Tty7App {
                 .child(self.window_chrome(cx))
         });
 
-        // With the tabs in the rail, the middle of the bar over the terminal
-        // is the way into Search Everywhere: a field-shaped button, centred,
-        // that opens the search where it stands. The rail beside it already
-        // names every tab, so the bar has no title of its own to repeat. The
-        // box alone takes the pointer; the rest of the bar still drags.
-        //
-        // Centred over the terminal column, not the bar: see `search_band`.
-        // Off macOS the bar spans the workspace while a document or the detail
-        // panel is docked, and centred on all of it the box landed under the
-        // document's hoisted header, which has no fill to hide it.
-        let docked_right = document_w
-            + match self.right_panel_open(cx) {
-                true => self.right_panel_px(window, cx),
-                false => 0.,
+        let workbench_bar = (!show_chips).then(|| {
+            let rail_open = self.sidebar_open(cx);
+            let sidebar_w = if rail_open {
+                self.sidebar_width.get()
+            } else {
+                0.
             };
-        let band = search_band(
-            cfg!(target_os = "macos"),
-            title_bar_strip_lead(window.is_fullscreen(), window.rem_size().as_f32()),
-            docked_right,
-            controls_w,
-            rail_collapsed.then(collapsed_rail_group_w),
-            (strip_chrome && docked_right <= 0.).then(trailing_chrome_tiles_w),
-        );
-        let centre_search = (!show_chips).then(|| {
-            // The chord as text, not caps: a cap's fill is this box's own
-            // grey, so on it a cap is only a gap between two letters.
-            let chord = crate::ui::keymap::effective_key("TogglePalette", cx)
-                .map(|spec| crate::ui::keymap::key_tokens(&spec).join(""));
-            // Two equal springs either side keep the box centred; each stops
-            // at the band's `clear`, and past that it is the box that gives.
-            let spring = || div().flex_1().min_w(px(band.clear));
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(band.left))
-                .right(px(band.right))
-                .flex()
-                .items_center()
-                .child(spring())
-                .child(
-                    h_flex()
-                        .id("titlebar-search")
-                        .occlude()
-                        .w(px(TITLEBAR_SEARCH_W))
-                        .min_w_0()
-                        // Enough of the bar that the label and its chord still
-                        // fit with a document docked beside the terminal; at a
-                        // half it read `Search Everywhe…` in exactly the
-                        // layout people search from most.
-                        .max_w(gpui::relative(0.6))
-                        .h(px(TITLEBAR_SEARCH_H))
-                        .items_center()
-                        .gap(px(7.))
-                        .pl(px(10.))
-                        .pr(px(10.))
-                        .rounded(px(7.))
-                        // The left rail's fill (`Surfaces::rail`, #f5f5f3 /
-                        // #1e1e20 on the default pair) — not `sidebar`, which
-                        // is the window's own fill and vanished into the bar.
-                        .bg(gpui::rgb(
-                            cx.global::<crate::ui::presets::Surfaces>().rail.base,
-                        ))
-                        .cursor_pointer()
-                        .text_size(window.rem_size() * 0.8125)
-                        .text_color(cx.theme().muted_foreground)
-                        .hover(|s| s.text_color(cx.theme().foreground))
-                        .child(Icon::new(IconName::Search).size(px(12.)).flex_shrink_0())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(t(L10nKey::AppMenuSearchEverywhere)),
+            let right_panel_w = if self.right_panel_open(cx) {
+                self.right_panel_px(window, cx)
+            } else {
+                0.
+            };
+            let terminal_col_w =
+                (f32::from(window.viewport_size().width) - sidebar_w - document_w - right_panel_w)
+                    .max(0.);
+            let titlebar_bg: gpui::Hsla =
+                gpui::rgb(cx.global::<crate::ui::presets::Surfaces>().rail.base).into();
+            let added_ink = crate::ui::presets::resting_ink(
+                cx.theme().success,
+                cx.theme().muted_foreground,
+                titlebar_bg,
+            );
+            let removed_ink = crate::ui::presets::resting_ink(
+                cx.theme().danger,
+                cx.theme().muted_foreground,
+                titlebar_bg,
+            );
+
+            let left_context = self.tabs.get(active).map(|tab| {
+                let focused_leaf = tab
+                    .pane
+                    .focused_or_first(window, cx)
+                    .or_else(|| tab.title_leaf(Some(window), cx));
+                let asleep = tab.is_asleep();
+                let ssh_dot = self.tab_ssh_dot(tab, cx);
+
+                let (agent, agent_status, model, effort, session_title, cwd_abbrev, env) =
+                    if let Some(leaf) = &focused_leaf {
+                        let view = leaf.read(cx);
+                        let agent = view.agent();
+                        let session = view.agent_session();
+                        let status = session.as_ref().map(|s| s.status);
+                        let model = session
+                            .as_ref()
+                            .and_then(|s| s.readout.model.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let effort = session
+                            .as_ref()
+                            .and_then(|s| s.readout.effort.as_deref())
+                            .and_then(format_effort_badge);
+                        let session_title = view.agent_title().map(str::to_string);
+                        let home = view.display_home(cx);
+                        let cwd_abbrev = view.cwd().map(|p| {
+                            abbreviate_home(&p.display().to_string(), home.as_deref()).into_owned()
+                        });
+                        let env = resolve_top_bar_env(&view, cx);
+                        (agent, status, model, effort, session_title, cwd_abbrev, env)
+                    } else {
+                        (
+                            tab.asleep_agent(),
+                            tab.agent_status(cx),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
                         )
-                        .when_some(chord, |row, chord| {
-                            row.child(div().flex_shrink_0().child(chord))
+                    };
+
+                let env_is_remote = matches!(env, Some(TopBarEnv::Remote(_)));
+                let vis = top_bar_visibility(terminal_col_w, env_is_remote);
+
+                let (label_view, _) = tab.label_view(Some(window), cx);
+                let raw_title = self.full_tab_label(tab, Some(window), cx);
+                let resolved_title = if agent.is_some() {
+                    crate::ui::tab_sidebar::agent_task_summary(
+                        &label_view,
+                        raw_title,
+                        session_title.as_deref(),
+                    )
+                } else {
+                    raw_title
+                };
+                let display_title = resolved_title.unwrap_or_else(|| {
+                    if agent.is_some() {
+                        t(L10nKey::WindowUntitled).to_string()
+                    } else {
+                        t_fmt(
+                            L10nKey::TabUnnamedShell,
+                            &[("n", &((active + 1).to_string()))],
+                        )
+                    }
+                });
+
+                let status_dot_color: Option<gpui::Hsla> = if asleep {
+                    Some(cx.theme().muted_foreground)
+                } else {
+                    match agent_status {
+                        Some(AgentStatus::Working) => Some(cx.theme().accent),
+                        Some(AgentStatus::Waiting) => Some(cx.theme().warning),
+                        Some(AgentStatus::Done) => Some(cx.theme().success),
+                        _ if agent.is_none() => ssh_dot.map(|rgb| gpui::rgb(rgb).into()),
+                        _ => None,
+                    }
+                };
+
+                let icon_glyph = if let Some(path) = agent.and_then(|a| a.colour_icon_path()) {
+                    gpui::img(path)
+                        .flex_shrink_0()
+                        .size(px(15.))
+                        .into_any_element()
+                } else {
+                    let ink: gpui::Hsla = match agent {
+                        Some(agent)
+                            if !crate::ui::presets::needs_edge(
+                                agent.accent_rgb(),
+                                cx.theme().background,
+                            ) =>
+                        {
+                            gpui::rgb(agent.accent_rgb()).into()
+                        }
+                        Some(_) => cx.theme().foreground,
+                        None => cx.theme().muted_foreground,
+                    };
+                    gpui::svg()
+                        .path(agent.map_or("icons/terminal.svg", |a| a.icon_path()))
+                        .flex_shrink_0()
+                        .size(px(15.))
+                        .text_color(ink)
+                        .into_any_element()
+                };
+
+                let icon_box = div()
+                    .id("titlebar-agent-icon")
+                    .flex_shrink_0()
+                    .relative()
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_glyph)
+                    .when_some(status_dot_color, |box_el, dot_color| {
+                        box_el.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .right_0()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(dot_color)
+                                .border_1()
+                                .border_color(cx.theme().background),
+                        )
+                    });
+
+                let rename_input = (!rail_open)
+                    .then(|| {
+                        self.renaming
+                            .as_ref()
+                            .filter(|r| r.tab == tab.tree_id.get())
+                            .map(|r| r.input.clone())
+                    })
+                    .flatten();
+
+                let tip_title = display_title.clone();
+                let tip_cwd = cwd_abbrev.clone();
+                let tip_model = match (model.as_deref(), effort.as_deref()) {
+                    (Some(m), Some(e)) => Some(format!("{m} · {e}")),
+                    (Some(m), None) => Some(m.to_string()),
+                    (None, Some(e)) => Some(e.to_string()),
+                    (None, None) => None,
+                };
+                let tip_env = env.as_ref().map(|e| match e {
+                    TopBarEnv::Remote(host) => host.clone(),
+                    TopBarEnv::Branch { name, .. } => name.clone(),
+                });
+
+                let title_el = match rename_input {
+                    Some(input) => div()
+                        .id("titlebar-rename")
+                        .occlude()
+                        .w(px(180.))
+                        .min_w(px(80.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(Input::new(&input).appearance(false).px_0())
+                        .into_any_element(),
+                    None => div()
+                        .id("titlebar-session-title")
+                        .occlude()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .tooltip(move |window, cx| {
+                            let tip_title = tip_title.clone();
+                            let tip_cwd = tip_cwd.clone();
+                            let tip_model = tip_model.clone();
+                            let tip_env = tip_env.clone();
+                            Tooltip::element(move |_, cx| {
+                                let muted = cx.theme().muted_foreground;
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .max_w(px(420.))
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(tip_title.clone()),
+                                    )
+                                    .when_some(tip_model.clone(), |col, meta| {
+                                        col.child(div().text_xs().text_color(muted).child(meta))
+                                    })
+                                    .when_some(tip_cwd.clone(), |col, cwd| {
+                                        col.child(
+                                            div()
+                                                .max_w(px(420.))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(cwd),
+                                        )
+                                    })
+                                    .when_some(tip_env.clone(), |col, env_str| {
+                                        col.child(div().text_xs().text_color(muted).child(env_str))
+                                    })
+                            })
+                            .build(window, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| match this.search.is_some() {
-                                true => this.close_search(window, cx),
-                                false => this.open_search(SearchTab::All, "", window, cx),
-                            }),
-                        ),
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 {
+                                this.start_rename(active, window, cx);
+                            }
+                        }))
+                        .child(display_title)
+                        .into_any_element(),
+                };
+
+                let pill_bg = gpui::rgb(cx.global::<crate::ui::presets::Surfaces>().rail.base);
+                let model_chip = (vis.show_model).then_some(model).flatten().map(|m| {
+                    div()
+                        .id("titlebar-model")
+                        .flex_shrink_0()
+                        .h(px(20.))
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .bg(pill_bg)
+                        .flex()
+                        .items_center()
+                        .max_w(px(160.))
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(div().truncate().child(m))
+                });
+                let effort_chip = (vis.show_model).then_some(effort).flatten().map(|e| {
+                    div()
+                        .id("titlebar-effort")
+                        .flex_shrink_0()
+                        .h(px(20.))
+                        .px(px(5.))
+                        .rounded(px(5.))
+                        .bg(cx.theme().accent.opacity(0.14))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().accent)
+                        .child(e)
+                });
+                let env_chip = (vis.show_env)
+                    .then_some(env)
+                    .flatten()
+                    .map(|env| match env {
+                        TopBarEnv::Remote(host) => h_flex()
+                            .id("titlebar-env-remote")
+                            .flex_shrink_0()
+                            .h(px(20.))
+                            .px(px(6.))
+                            .gap(px(4.))
+                            .rounded(px(5.))
+                            .bg(cx.theme().warning.opacity(0.14))
+                            .border_1()
+                            .border_color(cx.theme().warning.opacity(0.28))
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().warning)
+                            .child(
+                                gpui::svg()
+                                    .path("icons/machine-remote.svg")
+                                    .flex_shrink_0()
+                                    .size(px(11.))
+                                    .text_color(cx.theme().warning),
+                            )
+                            .child(div().max_w(px(140.)).truncate().child(host))
+                            .into_any_element(),
+                        TopBarEnv::Branch {
+                            name,
+                            added,
+                            removed,
+                        } => h_flex()
+                            .id("titlebar-env-branch")
+                            .occlude()
+                            .flex_shrink_0()
+                            .h(px(20.))
+                            .px(px(6.))
+                            .gap(px(4.))
+                            .rounded(px(5.))
+                            .bg(pill_bg)
+                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                            .cursor_pointer()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                gpui::svg()
+                                    .path("icons/git-branch.svg")
+                                    .flex_shrink_0()
+                                    .size(px(11.))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(div().max_w(px(120.)).truncate().child(name))
+                            .when(added > 0, |row| {
+                                row.child(div().text_color(added_ink).child(format!("+{added}")))
+                            })
+                            .when(removed > 0, |row| {
+                                row.child(
+                                    div().text_color(removed_ink).child(format!("−{removed}")),
+                                )
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_right_panel_tab(RightPanelTab::Scm, cx);
+                            }))
+                            .into_any_element(),
+                    });
+
+                h_flex()
+                    .id("titlebar-context")
+                    .flex_initial()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon_box)
+                    .child(title_el)
+                    .when_some(model_chip, |row, chip| row.child(chip))
+                    .when_some(effort_chip, |row, chip| row.child(chip))
+                    .when_some(env_chip, |row, chip| row.child(chip))
+            });
+
+            let rows = self.all_agent_rows(cx);
+            let attention_pill = attention_summary(&rows).map(|summary| {
+                let is_waiting = summary.waiting > 0;
+                let (bg, border, ink) = if is_waiting {
+                    (
+                        cx.theme().warning.opacity(0.15),
+                        cx.theme().warning.opacity(0.32),
+                        cx.theme().warning,
+                    )
+                } else {
+                    (
+                        cx.theme().success.opacity(0.14),
+                        cx.theme().success.opacity(0.30),
+                        cx.theme().success,
+                    )
+                };
+                let label = if is_waiting {
+                    t_fmt(
+                        L10nKey::TitlebarAttentionWaiting,
+                        &[("n", &summary.waiting.to_string())],
+                    )
+                } else {
+                    t_fmt(
+                        L10nKey::TitlebarAttentionDone,
+                        &[("n", &summary.unread_done.to_string())],
+                    )
+                };
+
+                let attention_tip = chord_tooltip(
+                    t(L10nKey::TitlebarAttentionTip),
+                    "FocusNextAgentNeedingAttention",
+                    cx,
+                );
+
+                h_flex()
+                    .id("titlebar-attention")
+                    .occlude()
+                    .flex_shrink_0()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .rounded_full()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink)
+                    .hover(|s| s.opacity(0.88))
+                    .tooltip(move |window, cx| attention_tip(window, cx).into())
+                    .child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(ink))
+                    .child(div().flex_shrink_0().child(label))
+                    .when(is_waiting && summary.unread_done > 0, |pill| {
+                        pill.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("·"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(cx.theme().success),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(cx.theme().success)
+                                .child(summary.unread_done.to_string()),
+                        )
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus_next_agent_needing_attention(window, cx);
+                    }))
+            });
+
+            let search_btn = crate::ui::app::resting_chrome(
+                div()
+                    .occlude()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                strip_chrome_shown,
+            )
+            .child(
+                chrome_tile(
+                    Button::new("titlebar-search-btn").icon(Icon::empty().path("icons/search.svg")),
+                    self.search.is_some(),
+                    cx,
                 )
-                .child(spring())
+                .rounded_lg()
+                .accessible_label(t(L10nKey::AppMenuSearchEverywhere))
+                .tooltip_element(chord_tooltip(
+                    t(L10nKey::AppMenuSearchEverywhere),
+                    "TogglePalette",
+                    cx,
+                ))
+                .on_click(
+                    cx.listener(|this, _, window, cx| match this.search.is_some() {
+                        true => this.close_search(window, cx),
+                        false => this.open_search(SearchTab::All, "", window, cx),
+                    }),
+                ),
+            );
+
+            let trailing_pad = (cfg!(target_os = "macos") && !strip_chrome)
+                .then(tile_trailing_inset)
+                .unwrap_or(0.);
+            let non_macos_doc_clear = (!cfg!(target_os = "macos") && document_w > 0.).then(|| {
+                if self.right_panel_open(cx) {
+                    document_w
+                } else {
+                    (document_w - trailing_chrome_w(window.is_fullscreen())).max(0.)
+                }
+            });
+
+            (
+                left_context,
+                attention_pill,
+                search_btn,
+                trailing_pad,
+                non_macos_doc_clear,
+            )
         });
+
+        let (wb_left, wb_attention, wb_search, wb_trailing_pad, wb_doc_clear) = match workbench_bar
+        {
+            Some((left, attention, search, pad, doc_clear)) => {
+                (left, attention, Some(search), pad, doc_clear)
+            }
+            None => (None, None, None, 0., None),
+        };
 
         h_flex()
             .id("tab-strip")
@@ -2783,11 +3203,23 @@ impl Tty7App {
             .when(!show_chips, |this| this.w_full())
             .pl_0()
             .min_w_0()
-            .when_some(centre_search, |this, search| this.child(search))
             .when_some(left_group, |this, g| this.child(g))
-            .child(chips)
-            .when(show_chips, move |this| this.child(add_button))
+            .when(show_chips, move |this| this.child(chips).child(add_button))
+            .when_some(wb_left, |this, left| this.child(left))
             .child(div().flex_1().min_w(px(GRAB_HANDLE_W)))
+            .when_some(wb_attention, |this, pill| this.child(pill))
+            .when_some(wb_search, |this, btn| {
+                this.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .when(wb_trailing_pad > 0., |row| row.pr(px(wb_trailing_pad)))
+                        .child(btn),
+                )
+            })
+            .when_some(wb_doc_clear, |this, w| {
+                this.child(div().flex_none().w(px(w)))
+            })
             .when_some(right_chrome, |this, chrome| match chrome_band_w {
                 Some(w) => this.child(
                     h_flex()
@@ -3157,73 +3589,99 @@ mod tests {
         assert_eq!(bare, px(1200. - lead - controls));
     }
 
-    /// Where a band lands in the terminal column, for a strip that starts
-    /// `lead` in and ends `strip_end` from the column's left edge.
-    fn band_in_column(band: SearchBand, lead: f32, strip_end: f32) -> (f32, f32) {
-        (lead + band.left, strip_end - band.right)
+    #[test]
+    fn top_bar_visibility_respects_breakpoints_and_keeps_remote_longer() {
+        assert_eq!(
+            top_bar_visibility(600., false),
+            TopBarVisibility {
+                show_model: true,
+                show_env: true,
+            }
+        );
+        assert_eq!(
+            top_bar_visibility(500., false),
+            TopBarVisibility {
+                show_model: true,
+                show_env: false,
+            }
+        );
+        assert_eq!(
+            top_bar_visibility(500., true),
+            TopBarVisibility {
+                show_model: true,
+                show_env: true,
+            }
+        );
+        assert_eq!(
+            top_bar_visibility(430., true),
+            TopBarVisibility {
+                show_model: false,
+                show_env: true,
+            }
+        );
+        assert_eq!(
+            top_bar_visibility(380., true),
+            TopBarVisibility {
+                show_model: false,
+                show_env: false,
+            }
+        );
     }
 
-    /// #1033, with the reporter's window: 1946pt wide, the rail collapsed.
-    /// The strip started 80pt in, after the traffic lights, and centred on it
-    /// the box sat at 1013 — 40pt right of the window's middle at 973.
     #[test]
-    fn with_the_rail_collapsed_on_macos_the_search_box_centres_on_the_window() {
-        let (w, lead) = (1946., TRAFFIC_LIGHTS_LEAD);
-        let band = search_band(true, lead, 0., 0., Some(58.), Some(49.));
-        let (l, r) = band_in_column(band, lead, w);
-        assert_eq!((l, r), (0., w));
-        assert_eq!((l + r) / 2., 973.);
-        // Clear of the traffic lights and the two tiles after them, at both
-        // ends so that clearing them does not pull the box off centre.
-        assert_eq!(band.clear, lead + 58. + TITLEBAR_SEARCH_CLEAR_GAP);
+    fn attention_summary_counts_waiting_and_unread_done() {
+        let row = |leaf_id, status, unread| crate::ui::tray::AgentRow {
+            leaf_id,
+            agent: CLIAgent::Codex,
+            status,
+            detail: String::new(),
+            since_ms: None,
+            unread,
+            waited: None,
+        };
+        assert_eq!(attention_summary(&[]), None);
+        assert_eq!(
+            attention_summary(&[
+                row(1, AgentStatus::Idle, false),
+                row(2, AgentStatus::Working, false),
+                row(3, AgentStatus::Done, false),
+            ]),
+            None
+        );
+        assert_eq!(
+            attention_summary(&[
+                row(1, AgentStatus::Waiting, false),
+                row(2, AgentStatus::Done, true),
+                row(3, AgentStatus::Done, false),
+                row(4, AgentStatus::Waiting, false),
+            ]),
+            Some(TopBarAttention {
+                waiting: 2,
+                unread_done: 1,
+            })
+        );
     }
 
-    /// With the rail open, the title bar sits in the terminal column but
-    /// still leaves the traffic lights' lead before the strip, over nothing
-    /// — the lights are over the rail. The band reaches back over that too,
-    /// and centres on the column.
     #[test]
-    fn with_the_rail_open_on_macos_the_search_box_centres_on_the_terminal_column() {
-        let (column, lead) = (1200., TRAFFIC_LIGHTS_LEAD);
-        let band = search_band(true, lead, 0., 0., None, Some(49.));
-        assert_eq!(band_in_column(band, lead, column), (0., column));
-        assert_eq!(band.clear, 49. + TITLEBAR_SEARCH_CLEAR_GAP);
-
-        // A docked panel on macOS is beside the column, not under its bar:
-        // nothing to subtract from the strip's end.
-        let docked = search_band(true, lead, 360., 0., None, None);
-        assert_eq!(band_in_column(docked, lead, column), (0., column));
-        assert_eq!(docked.clear, 0.);
+    fn format_effort_badge_trims_and_uppercases() {
+        assert_eq!(format_effort_badge(" xhigh ").as_deref(), Some("XHIGH"));
+        assert_eq!(format_effort_badge("high").as_deref(), Some("HIGH"));
+        assert_eq!(format_effort_badge("   "), None);
+        assert_eq!(format_effort_badge(""), None);
     }
 
-    /// Fullscreen keeps the traffic lights' lead and adds the bar's own inset.
     #[test]
-    fn fullscreen_on_macos_reaches_back_over_the_bars_extra_inset_as_well() {
-        let lead = TRAFFIC_LIGHTS_LEAD + 12.;
-        let band = search_band(true, lead, 0., 0., Some(58.), Some(49.));
-        assert_eq!(band_in_column(band, lead, 1440.), (0., 1440.));
-    }
-
-    /// Off macOS the bar spans the docked columns and stops short of the
-    /// window buttons; the band ends where the terminal column does, as it
-    /// always has, and now starts where it does too.
-    #[test]
-    fn off_macos_the_band_is_the_terminal_column_beside_a_docked_panel() {
-        let (w, lead, controls, panel) = (1600., 12., 102., 360.);
-        let strip_end = w - controls;
-        let band = search_band(false, lead, panel, controls, None, None);
-        assert_eq!(band.right, panel - controls);
-        assert_eq!(band_in_column(band, lead, strip_end), (0., w - panel));
-
-        // Nothing docked: the band runs to the end of the strip, short of
-        // the window buttons, and keeps clear of the tiles standing there.
-        let bare = search_band(false, lead, 0., controls, None, Some(38.));
-        assert_eq!(band_in_column(bare, lead, strip_end), (0., strip_end));
-        assert_eq!(bare.clear, 38. + TITLEBAR_SEARCH_CLEAR_GAP);
-
-        // A panel narrower than the buttons leaves no room to take off.
-        let thin = search_band(false, lead, 80., controls, None, None);
-        assert_eq!(thin.right, 0.);
+    fn title_bar_lead_adjusts_for_macos_sidebar_state() {
+        assert_eq!(
+            crate::ui::app::title_bar_lead(true, true),
+            crate::ui::app::CONTENT_INSET
+        );
+        assert_eq!(
+            crate::ui::app::title_bar_lead(true, false),
+            TRAFFIC_LIGHTS_LEAD
+        );
+        assert_eq!(crate::ui::app::title_bar_lead(false, true), 12.);
+        assert_eq!(crate::ui::app::title_bar_lead(false, false), 12.);
     }
 
     /// Most of these tests are about where a title is *cut*, not about what
@@ -4003,6 +4461,57 @@ mod tests {
                 app.tab_title_tooltip(tab, index, Some(window), cx),
                 None,
                 "and the row is showing the whole path, so it stays quiet"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn new_session_titles_use_a_placeholder_instead_of_the_directory(cx: &mut TestAppContext) {
+        use crate::ui::pane::{Pane, PaneSlot};
+
+        crate::ui::i18n::set_locale("zh-CN");
+        let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
+        let (view, _stream) = app.update_in(&mut vcx, |app, window, cx| {
+            let (view, stream) = crate::terminal::view::quiet_test_pane(1, window, cx);
+            view.read(cx)
+                .terminal
+                .seed_cwd(Some(std::path::PathBuf::from("/work/repo")));
+            app.tabs
+                .push(crate::ui::app::Tab::new(Pane::leaf(PaneSlot::Ready(
+                    view.clone(),
+                ))));
+            app.active = app.tabs.len() - 1;
+            (view, stream)
+        });
+        vcx.background_executor.run_until_parked();
+
+        for title in [
+            crate::terminal::view::DEFAULT_TITLE,
+            "/work/repo",
+            "dev@host:/work/repo",
+        ] {
+            view.update(&mut vcx, |view, _| view.title = title.into());
+            app.update_in(&mut vcx, |app, window, cx| {
+                assert_eq!(
+                    app.full_tab_label(&app.tabs[app.active], Some(window), cx)
+                        .as_deref(),
+                    Some("新会话"),
+                    "{title}"
+                );
+            });
+        }
+        view.update(&mut vcx, |view, _| view.title = "Build project".into());
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert_eq!(
+                app.full_tab_label(&app.tabs[app.active], Some(window), cx)
+                    .as_deref(),
+                Some("Build project")
+            );
+            app.tabs[app.active].name = Some("My session".into());
+            assert_eq!(
+                app.full_tab_label(&app.tabs[app.active], Some(window), cx)
+                    .as_deref(),
+                Some("My session")
             );
         });
     }

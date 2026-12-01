@@ -2335,6 +2335,7 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppMenuReportIssue => "問題を報告…",
         L10nKey::AppMenuRestartServer => "tty7 server を再起動…",
         L10nKey::WindowUntitled => "無題",
+        L10nKey::SessionNewTitle => "新しいセッション",
         L10nKey::TrayShowTty7 => "tty7 を表示",
         L10nKey::TrayNotifications => "通知",
         L10nKey::TrayAgentNeedsInput => "入力が必要",
@@ -2481,6 +2482,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsCopyJoinWrappedDesc => {
             "Claude Code のペインで、Claude が画面端で折り返した行をつなげ、段落を 1 行として貼り付けます。⌘⌥C または「そのままコピー」で表示どおりにコピーします"
         }
+        L10nKey::TitlebarAttentionWaiting => "{n} 件待機中",
+        L10nKey::TitlebarAttentionDone => "{n} 件完了",
+        L10nKey::TitlebarAttentionTip => "確認が必要な次のエージェントに移動",
     })
 }
 

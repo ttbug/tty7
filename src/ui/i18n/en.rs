@@ -2264,6 +2264,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppMenuReportIssue => "Report an Issue…",
         L10nKey::AppMenuRestartServer => "Restart tty7 server…",
         L10nKey::WindowUntitled => "Untitled",
+        L10nKey::SessionNewTitle => "New session",
         L10nKey::TrayShowTty7 => "Show tty7",
         L10nKey::TrayNotifications => "Notifications",
         L10nKey::TrayAgentNeedsInput => "needs input",
@@ -2406,6 +2407,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsCopyJoinWrappedDesc => {
             "In a Claude Code pane, rejoin the lines Claude wrapped at the pane's edge, so a paragraph pastes as one line. ⌘⌥C or Copy Raw copies them as shown"
         }
+        L10nKey::TitlebarAttentionWaiting => "{n} waiting",
+        L10nKey::TitlebarAttentionDone => "{n} done",
+        L10nKey::TitlebarAttentionTip => "Jump to next agent needing attention",
     }
 }
 

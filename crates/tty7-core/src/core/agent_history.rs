@@ -99,6 +99,15 @@ pub fn session_title(roots: &Roots, key: &SessionKey) -> Option<String> {
                 .ok()?;
             opencode_title(&conn, &key.id, title)
         })?,
+        CLIAgent::Antigravity => {
+            let conn = open_read_only(&roots.antigravity.join("conversation_summaries.db"))?;
+            conn.query_row(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                [&key.id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()?
+        }
         _ => return None,
     };
     let title = title.trim();
@@ -219,6 +228,8 @@ pub struct Roots {
     pub codex: PathBuf,
     /// `$GEMINI_CLI_HOME/.gemini`, else `~/.gemini`.
     pub gemini: PathBuf,
+    /// Antigravity CLI's history, separate from the IDE: `~/.gemini/antigravity-cli`.
+    pub antigravity: PathBuf,
     /// `$QWEN_HOME`, else `~/.qwen`.
     pub qwen: PathBuf,
     /// `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
@@ -253,6 +264,7 @@ impl Roots {
             claude: home.join(".claude"),
             codex: home.join(".codex"),
             gemini: home.join(".gemini"),
+            antigravity: home.join(".gemini").join("antigravity-cli"),
             qwen: home.join(".qwen"),
             pi: home.join(".pi").join("agent"),
             omp: home.join(".omp").join("agent"),
@@ -2230,6 +2242,69 @@ mod tests {
                 ("ses_named".into(), "Fix login".into(), 2),
             ]
         );
+    }
+
+    #[test]
+    fn live_antigravity_titles_read_the_cli_database_and_follow_wal_renames() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        let cli = home.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        let conn = rusqlite::Connection::open(cli.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
+             INSERT INTO conversation_summaries VALUES ('agy-session-1', '  Fix sidebar  ');
+             INSERT INTO conversation_summaries VALUES ('agy-session-10', 'Other session');",
+        )
+        .unwrap();
+        let ide = home.path().join(".gemini/antigravity");
+        std::fs::create_dir_all(&ide).unwrap();
+        rusqlite::Connection::open(ide.join("conversation_summaries.db")).unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
+                 INSERT INTO conversation_summaries VALUES ('agy-session-1', 'Unrelated IDE title');",
+            ).unwrap();
+        let mut key = SessionKey {
+            agent: CLIAgent::Antigravity,
+            id: "agy-session-1".into(),
+        };
+        assert_eq!(session_title(&roots, &key).as_deref(), Some("Fix sidebar"));
+        conn.execute(
+            "UPDATE conversation_summaries SET title = 'Renamed live' WHERE conversation_id = ?1",
+            [&key.id],
+        )
+        .unwrap();
+        assert_eq!(session_title(&roots, &key).as_deref(), Some("Renamed live"));
+        for id in ["agy-session", "missing", "' OR 1=1 --"] {
+            key.id = id.into();
+            assert_eq!(session_title(&roots, &key), None);
+        }
+        key.id = "agy-session-1".into();
+        conn.execute(
+            "UPDATE conversation_summaries SET title = '  ' WHERE conversation_id = ?1",
+            [&key.id],
+        )
+        .unwrap();
+        assert_eq!(session_title(&roots, &key), None);
+    }
+
+    #[test]
+    fn missing_or_corrupt_antigravity_history_does_not_create_a_database() {
+        let local = tempfile::tempdir().unwrap();
+        let roots = Roots::under(local.path());
+        let key = SessionKey {
+            agent: CLIAgent::Antigravity,
+            id: "same-id".into(),
+        };
+        assert_eq!(session_title(&roots, &key), None);
+        let path = local
+            .path()
+            .join(".gemini/antigravity-cli/conversation_summaries.db");
+        assert!(!path.exists());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "invalid database").unwrap();
+        assert_eq!(session_title(&roots, &key), None);
     }
 
     #[test]
