@@ -1339,6 +1339,7 @@ l10n_keys! {
     AppMenuReportIssue,
     AppMenuRestartServer,
     WindowUntitled,
+    SessionNewTitle,
     TrayShowTty7,
     TrayNotifications,
     TrayAgentNeedsInput,
@@ -1905,6 +1906,9 @@ l10n_keys! {
     SettingsCopyJoinWrapped,
     SettingsCopyJoinWrappedDesc,
     SettingsSearchCopyJoinWrappedKeywords,
+    TitlebarAttentionWaiting,
+    TitlebarAttentionDone,
+    TitlebarAttentionTip,
 }
 
 /// The source control strings that are translated but not yet displayed.

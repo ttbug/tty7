@@ -1797,6 +1797,7 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppMenuReportIssue => "Сообщить о проблеме…",
         L10nKey::AppMenuRestartServer => "Перезапустить сервер tty7…",
         L10nKey::WindowUntitled => "Без имени",
+        L10nKey::SessionNewTitle => "Новая сессия",
         L10nKey::TrayShowTty7 => "Показать tty7",
         L10nKey::TrayNotifications => "Уведомления",
         L10nKey::TrayAgentNeedsInput => "ждёт ввода",
@@ -2501,6 +2502,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsCopyJoinWrappedDesc => {
             "В панели Claude Code склеивать строки, которые Claude перенёс у края панели, чтобы абзац вставлялся одной строкой. ⌘⌥C или «Копировать как есть» копируют их как на экране"
         }
+        L10nKey::TitlebarAttentionWaiting => "Ожидают: {n}",
+        L10nKey::TitlebarAttentionDone => "Готово: {n}",
+        L10nKey::TitlebarAttentionTip => "Перейти к следующему агенту, ждущему вас",
     })
 }
 

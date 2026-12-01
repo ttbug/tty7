@@ -603,7 +603,11 @@ fn not_found(msg: impl Into<String>) -> io::Error {
 impl MachineStore {
     pub fn open(path: impl Into<PathBuf>) -> Arc<MachineStore> {
         let path = path.into();
-        let machine = load_machine(&path);
+        let mut machine = load_machine(&path);
+        let recovered = crate::core::agent_history::recover_codex_sessions(
+            &mut machine.panes,
+            crate::core::agent_history::Roots::local().as_ref(),
+        );
         Arc::new(MachineStore {
             path,
             state: Mutex::new(machine),
@@ -611,7 +615,7 @@ impl MachineStore {
             notify_order: Mutex::new(()),
             subscribers: Mutex::new(Vec::new()),
             next_subscriber: AtomicU64::new(1),
-            unwritten: AtomicBool::new(false),
+            unwritten: AtomicBool::new(recovered),
             flushing: AtomicBool::new(false),
         })
     }
@@ -2103,6 +2107,43 @@ mod tests {
     fn store() -> (Arc<MachineStore>, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
         (MachineStore::open(dir.path().join(MACHINE_FILE)), dir)
+    }
+
+    #[test]
+    fn restarting_recovers_a_codex_session_from_its_saved_resume_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MACHINE_FILE);
+        let id = "01a22bfd-78c3-7360-8465-2811cfec935c";
+        let mut pane = PaneRecord::new(738);
+        pane.agent = Some(AgentFacts {
+            agent: CLIAgent::Codex,
+            session_id: None,
+            launch_argv: Some(vec!["codex".into(), "resume".into(), id.into()]),
+            status: None,
+        });
+        let machine = Machine {
+            panes: vec![pane],
+            ..Machine::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&machine).unwrap()).unwrap();
+
+        let store = MachineStore::open(&path);
+        assert_eq!(
+            store
+                .pane(738)
+                .unwrap()
+                .agent
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some(id)
+        );
+        store.flush();
+        let saved = load_machine(&path);
+        assert_eq!(
+            saved.panes[0].agent.as_ref().unwrap().session_id.as_deref(),
+            Some(id)
+        );
     }
 
     #[test]

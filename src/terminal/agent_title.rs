@@ -15,7 +15,7 @@ pub(super) struct TitleKey {
 pub(crate) fn supports_title(agent: CLIAgent) -> bool {
     matches!(
         agent,
-        CLIAgent::Codex | CLIAgent::Claude | CLIAgent::OpenCode
+        CLIAgent::Codex | CLIAgent::Claude | CLIAgent::OpenCode | CLIAgent::Antigravity
     )
 }
 
@@ -128,12 +128,13 @@ mod tests {
             "same-id",
         );
         let claude = key(HostId::LOCAL, CLIAgent::Claude, "same-id");
+        let antigravity = key(HostId::LOCAL, CLIAgent::Antigravity, "same-id");
         let other = key(HostId::LOCAL, CLIAgent::Codex, "same-id-2");
         let now = Instant::now();
         cache.set_key(Some(local.clone()));
         let first = cache.begin(now).unwrap();
         cache.finish(&local, first, Ok(Some("Local".into())));
-        for next in [remote, claude, other] {
+        for next in [remote, claude, antigravity, other] {
             assert_eq!(cache.title(&next), None);
             cache.set_key(Some(next.clone()));
             let generation = cache.begin(now).unwrap();

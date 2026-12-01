@@ -99,10 +99,124 @@ pub fn session_title(roots: &Roots, key: &SessionKey) -> Option<String> {
                 .ok()?;
             opencode_title(&conn, &key.id, title)
         })?,
+        CLIAgent::Antigravity => {
+            let conn = open_read_only(&roots.antigravity.join("conversation_summaries.db"))?;
+            conn.query_row(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                [&key.id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()?
+        }
         _ => return None,
     };
     let title = title.trim();
     (!title.is_empty()).then(|| title.to_string())
+}
+
+/// Repair missing Codex IDs before the host hands its saved panes to a client.
+/// A directory alone never identifies a conversation: the saved command or a
+/// UUID in the saved status title must identify it too.
+pub(crate) fn recover_codex_sessions(
+    panes: &mut [crate::core::machine::PaneRecord],
+    roots: Option<&Roots>,
+) -> bool {
+    let mut files = None;
+    let mut changed = false;
+    for pane in panes {
+        let Some(agent) = pane.agent.as_mut() else {
+            continue;
+        };
+        if agent.agent != CLIAgent::Codex || agent.session_id.is_some() || pane.ssh_spec.is_some() {
+            continue;
+        }
+        let id = agent
+            .launch_argv
+            .as_deref()
+            .and_then(|argv| CLIAgent::Codex.resumed_session_id(argv))
+            .or_else(|| {
+                let prefix = codex_title_session_prefix(pane.osc_title.as_deref()?)?;
+                let cwd = Path::new(pane.cwd.as_deref()?);
+                let roots = roots?;
+                let files = files.get_or_insert_with(|| codex_files(&roots.codex));
+                codex_session_for_prefix(files, prefix, cwd)
+            });
+        if let Some(id) = id {
+            agent.session_id = Some(id);
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(crate) fn codex_title_session_prefix(title: &str) -> Option<&str> {
+    let mut fields = title.split('|').map(str::trim);
+    if !fields.next()?.eq_ignore_ascii_case("codex")
+        || fields.next()?.is_empty()
+        || fields.next()?.is_empty()
+    {
+        return None;
+    }
+    let token = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let truncated = token
+        .strip_suffix("...")
+        .or_else(|| token.strip_suffix('…'));
+    let prefix = truncated.unwrap_or(token);
+    (prefix.len() >= 8
+        && prefix.len() <= 36
+        && (truncated.is_some() || prefix.len() == 36)
+        && prefix.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        }))
+    .then_some(prefix)
+}
+
+fn codex_session_for_prefix(files: &[Found], prefix: &str, cwd: &Path) -> Option<String> {
+    use std::io::BufRead as _;
+
+    let mut found = None;
+    for file in files {
+        let Some(stem) = file.path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(id) = stem.get(stem.len().saturating_sub(36)..) else {
+            continue;
+        };
+        if !stem.starts_with("rollout-")
+            || !id.starts_with(prefix)
+            || uuid::Uuid::parse_str(id).is_err()
+        {
+            continue;
+        }
+        // Only the metadata is needed, even for sessions with no first prompt.
+        // An unreadable matching candidate prevents proving uniqueness.
+        let mut line = Vec::new();
+        std::io::BufReader::new(File::open(&file.path).ok()?.take(CODEX_HEAD_BYTES))
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        let record: Value = serde_json::from_slice(&line).ok()?;
+        let meta = record.get("payload")?;
+        if record.get("type").and_then(Value::as_str) != Some("session_meta")
+            || str_field(meta, "id") != Some(id)
+        {
+            return None;
+        }
+        if codex_not_the_users(meta) || str_field(meta, "cwd").map(Path::new) != Some(cwd) {
+            continue;
+        }
+        if found.as_deref().is_some_and(|previous| previous != id) {
+            return None;
+        }
+        found = Some(id.to_string());
+    }
+    found
 }
 
 /// Where each agent keeps its history on this computer.
@@ -114,6 +228,8 @@ pub struct Roots {
     pub codex: PathBuf,
     /// `$GEMINI_CLI_HOME/.gemini`, else `~/.gemini`.
     pub gemini: PathBuf,
+    /// Antigravity CLI's history, separate from the IDE: `~/.gemini/antigravity-cli`.
+    pub antigravity: PathBuf,
     /// `$QWEN_HOME`, else `~/.qwen`.
     pub qwen: PathBuf,
     /// `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`.
@@ -148,6 +264,7 @@ impl Roots {
             claude: home.join(".claude"),
             codex: home.join(".codex"),
             gemini: home.join(".gemini"),
+            antigravity: home.join(".gemini").join("antigravity-cli"),
             qwen: home.join(".qwen"),
             pi: home.join(".pi").join("agent"),
             omp: home.join(".omp").join("agent"),
@@ -1584,6 +1701,171 @@ mod tests {
         }))
     }
 
+    const RECOVERED_CODEX_ID: &str = "01a22bfd-78c3-7360-8465-2811cfec935c";
+
+    fn codex_pane_without_id() -> crate::core::machine::PaneRecord {
+        let mut pane = crate::core::machine::PaneRecord::new(738);
+        pane.cwd = Some("/work".into());
+        pane.osc_title = Some("codex | tty7 | Ready | 01a22bfd-78c3-7360-8465-2811c...".into());
+        pane.agent = Some(crate::core::machine::AgentFacts {
+            agent: CLIAgent::Codex,
+            session_id: None,
+            launch_argv: Some(vec!["codex".into()]),
+            status: None,
+        });
+        pane
+    }
+
+    fn write_recovery_rollout(roots: &Roots, id: &str, extra: Value) -> PathBuf {
+        let dir = roots.codex.join("sessions/2026/11/30");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut meta = json!({"id": id});
+        meta.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let path = dir.join(format!("rollout-time-{id}.jsonl"));
+        std::fs::write(&path, codex_meta(meta)).unwrap();
+        path
+    }
+
+    #[test]
+    fn codex_recovery_matches_the_saved_title_without_a_prompt_or_history_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        write_recovery_rollout(&roots, RECOVERED_CODEX_ID, json!({}));
+        for i in 0..=MAX_SESSIONS {
+            let id = format!("00000000-0000-0000-0000-{i:012x}");
+            write_recovery_rollout(&roots, &id, json!({}));
+        }
+        let mut panes = [codex_pane_without_id()];
+        assert!(recover_codex_sessions(&mut panes, Some(&roots)));
+        assert_eq!(
+            panes[0].agent.as_ref().unwrap().session_id.as_deref(),
+            Some(RECOVERED_CODEX_ID)
+        );
+        assert!(
+            !recover_codex_sessions(&mut panes, Some(&roots)),
+            "already captured IDs are unchanged"
+        );
+    }
+
+    #[test]
+    fn codex_recovery_rejects_ambiguous_prefixes_and_other_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        write_recovery_rollout(&roots, RECOVERED_CODEX_ID, json!({"cwd": "/else"}));
+        let mut panes = [codex_pane_without_id()];
+        assert!(!recover_codex_sessions(&mut panes, Some(&roots)));
+        let other = "01a22bfd-78c3-7360-8465-2811c0000000";
+        write_recovery_rollout(&roots, other, json!({}));
+        assert!(
+            recover_codex_sessions(&mut panes, Some(&roots)),
+            "only the same directory matches"
+        );
+        assert_eq!(
+            panes[0].agent.as_ref().unwrap().session_id.as_deref(),
+            Some(other)
+        );
+        panes[0] = codex_pane_without_id();
+        write_recovery_rollout(&roots, RECOVERED_CODEX_ID, json!({}));
+        assert!(
+            !recover_codex_sessions(&mut panes, Some(&roots)),
+            "two sessions in the directory cannot be guessed"
+        );
+    }
+
+    #[test]
+    fn codex_recovery_keeps_reported_ids_and_prefers_explicit_resume_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        write_recovery_rollout(&roots, RECOVERED_CODEX_ID, json!({}));
+        let mut panes = [codex_pane_without_id()];
+        let other = "01a0cc92-c783-7732-be55-c22ef2f4ccae";
+        panes[0].agent.as_mut().unwrap().launch_argv =
+            Some(vec!["codex".into(), "resume".into(), other.into()]);
+        assert!(
+            recover_codex_sessions(&mut panes, None),
+            "argv needs no history or home directory"
+        );
+        assert_eq!(
+            panes[0].agent.as_ref().unwrap().session_id.as_deref(),
+            Some(other)
+        );
+        assert!(!recover_codex_sessions(&mut panes, Some(&roots)));
+        assert_eq!(
+            panes[0].agent.as_ref().unwrap().session_id.as_deref(),
+            Some(other)
+        );
+    }
+
+    #[test]
+    fn codex_recovery_requires_a_valid_saved_identity_and_user_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        let path = write_recovery_rollout(
+            &roots,
+            RECOVERED_CODEX_ID,
+            json!({"source": {"subagent": "worker"}}),
+        );
+        let mut panes = [codex_pane_without_id()];
+        assert!(!recover_codex_sessions(&mut panes, Some(&roots)));
+        std::fs::write(path, "broken metadata\n").unwrap();
+        assert!(!recover_codex_sessions(&mut panes, Some(&roots)));
+        write_recovery_rollout(&roots, RECOVERED_CODEX_ID, json!({}));
+        for title in [
+            "codex | tty7 | Ready",
+            "codex | tty7 | Ready | 01a...",
+            "task | tty7 | Ready | 01a22bfd...",
+            "codex | tty7 | Ready | 01a22bfd",
+            "codex | tty7 | Ready | 01a22bfd-zzzz...",
+            "codex | tty7 | Ready | 01a22bfd... | other",
+        ] {
+            panes[0].osc_title = Some(title.into());
+            assert!(!recover_codex_sessions(&mut panes, Some(&roots)), "{title}");
+        }
+        panes[0] = codex_pane_without_id();
+        panes[0].cwd = None;
+        assert!(!recover_codex_sessions(&mut panes, Some(&roots)));
+        panes[0] = codex_pane_without_id();
+        panes[0].agent.as_mut().unwrap().agent = CLIAgent::Claude;
+        assert!(!recover_codex_sessions(&mut panes, Some(&roots)));
+    }
+
+    #[test]
+    fn codex_recovery_accepts_full_ids_and_unicode_ellipsis_in_status_titles() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        write_recovery_rollout(&roots, RECOVERED_CODEX_ID, json!({}));
+        for token in [RECOVERED_CODEX_ID, "01a22bfd-78c3-7360-8465-2811c…"] {
+            let mut panes = [codex_pane_without_id()];
+            panes[0].osc_title = Some(format!("codex | tty7 | Working | {token}"));
+            assert!(recover_codex_sessions(&mut panes, Some(&roots)));
+            assert_eq!(
+                panes[0].agent.as_ref().unwrap().session_id.as_deref(),
+                Some(RECOVERED_CODEX_ID)
+            );
+        }
+    }
+
+    #[test]
+    fn codex_recovery_does_not_borrow_local_history_for_native_ssh_panes() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        write_recovery_rollout(&roots, RECOVERED_CODEX_ID, json!({}));
+        let mut panes = [codex_pane_without_id()];
+        panes[0].ssh_spec = Some(Box::new(
+            serde_json::from_value(json!({
+                "host": "remote.example",
+                "port": 22,
+                "user": "dev",
+                "auth_mode": "auto"
+            }))
+            .unwrap(),
+        ));
+        assert!(!recover_codex_sessions(&mut panes, Some(&roots)));
+        assert!(panes[0].agent.as_ref().unwrap().session_id.is_none());
+    }
+
     #[test]
     fn live_codex_titles_follow_renames_and_match_the_full_session_id() {
         let home = tempfile::tempdir().unwrap();
@@ -1960,6 +2242,69 @@ mod tests {
                 ("ses_named".into(), "Fix login".into(), 2),
             ]
         );
+    }
+
+    #[test]
+    fn live_antigravity_titles_read_the_cli_database_and_follow_wal_renames() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        let cli = home.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        let conn = rusqlite::Connection::open(cli.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
+             INSERT INTO conversation_summaries VALUES ('agy-session-1', '  Fix sidebar  ');
+             INSERT INTO conversation_summaries VALUES ('agy-session-10', 'Other session');",
+        )
+        .unwrap();
+        let ide = home.path().join(".gemini/antigravity");
+        std::fs::create_dir_all(&ide).unwrap();
+        rusqlite::Connection::open(ide.join("conversation_summaries.db")).unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
+                 INSERT INTO conversation_summaries VALUES ('agy-session-1', 'Unrelated IDE title');",
+            ).unwrap();
+        let mut key = SessionKey {
+            agent: CLIAgent::Antigravity,
+            id: "agy-session-1".into(),
+        };
+        assert_eq!(session_title(&roots, &key).as_deref(), Some("Fix sidebar"));
+        conn.execute(
+            "UPDATE conversation_summaries SET title = 'Renamed live' WHERE conversation_id = ?1",
+            [&key.id],
+        )
+        .unwrap();
+        assert_eq!(session_title(&roots, &key).as_deref(), Some("Renamed live"));
+        for id in ["agy-session", "missing", "' OR 1=1 --"] {
+            key.id = id.into();
+            assert_eq!(session_title(&roots, &key), None);
+        }
+        key.id = "agy-session-1".into();
+        conn.execute(
+            "UPDATE conversation_summaries SET title = '  ' WHERE conversation_id = ?1",
+            [&key.id],
+        )
+        .unwrap();
+        assert_eq!(session_title(&roots, &key), None);
+    }
+
+    #[test]
+    fn missing_or_corrupt_antigravity_history_does_not_create_a_database() {
+        let local = tempfile::tempdir().unwrap();
+        let roots = Roots::under(local.path());
+        let key = SessionKey {
+            agent: CLIAgent::Antigravity,
+            id: "same-id".into(),
+        };
+        assert_eq!(session_title(&roots, &key), None);
+        let path = local
+            .path()
+            .join(".gemini/antigravity-cli/conversation_summaries.db");
+        assert!(!path.exists());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "invalid database").unwrap();
+        assert_eq!(session_title(&roots, &key), None);
     }
 
     #[test]

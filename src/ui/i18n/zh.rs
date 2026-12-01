@@ -2113,6 +2113,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppMenuReportIssue => "报告问题…",
         L10nKey::AppMenuRestartServer => "重启 tty7 server…",
         L10nKey::WindowUntitled => "未命名",
+        L10nKey::SessionNewTitle => "新会话",
         L10nKey::TrayShowTty7 => "显示 tty7",
         L10nKey::TrayNotifications => "通知",
         L10nKey::TrayAgentNeedsInput => "需要输入",
@@ -2251,6 +2252,9 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsCopyJoinWrappedDesc => {
             "在 Claude Code 窗格中，将 Claude 在窗格边缘折行的内容重新合并，段落粘贴为一行。⌘⌥C 或“原样复制”按显示内容复制"
         }
+        L10nKey::TitlebarAttentionWaiting => "{n} 待确认",
+        L10nKey::TitlebarAttentionDone => "{n} 已完成",
+        L10nKey::TitlebarAttentionTip => "跳转到下一个需要处理的 Agent",
     })
 }
 

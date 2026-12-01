@@ -369,6 +369,18 @@ pub(crate) const TITLE_BAR_LEAD: f32 = if cfg!(target_os = "macos") {
     12.
 };
 
+pub(crate) fn title_bar_lead(macos: bool, sidebar_open: bool) -> f32 {
+    if macos {
+        if sidebar_open {
+            CONTENT_INSET
+        } else {
+            crate::ui::theme::TRAFFIC_LIGHTS_LEAD
+        }
+    } else {
+        12.
+    }
+}
+
 pub(crate) const WINDOW_CONTROLS_W: f32 = if cfg!(target_os = "macos") { 0. } else { 102. };
 
 pub(crate) fn title_bar_hug_offset() -> f32 {
@@ -2460,16 +2472,10 @@ impl Tty7App {
         agents
     }
 
-    /// Reveal the agent pane that has been waiting on the user longest, or
-    /// the next one after the focused pane on a repeated press
-    /// ([`crate::ui::tray::next_needing_attention`]). Every open window's
-    /// agents count, the same set the tray menu lists, and one in another
-    /// window is revealed there the way a tray pick would.
-    pub(crate) fn focus_next_agent_needing_attention(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn all_agent_rows(&self, cx: &mut Context<Self>) -> Vec<crate::ui::tray::AgentRow> {
+        if !cx.has_global::<crate::ui::windows::WindowRegistry>() {
+            return self.agent_rows(cx);
+        }
         // In window order, so ties break the same way whichever window the
         // press lands in. This window's own rows are read from `self`: its
         // entity is mid-update and cannot be read through the registry.
@@ -2488,6 +2494,20 @@ impl Tty7App {
         if !seen_self {
             rows.extend(self.agent_rows(cx));
         }
+        rows
+    }
+
+    /// Reveal the agent pane that has been waiting on the user longest, or
+    /// the next one after the focused pane on a repeated press
+    /// ([`crate::ui::tray::next_needing_attention`]). Every open window's
+    /// agents count, the same set the tray menu lists, and one in another
+    /// window is revealed there the way a tray pick would.
+    pub(crate) fn focus_next_agent_needing_attention(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.all_agent_rows(cx);
         let current = self
             .focused_leaf(window, cx)
             .map(|leaf| leaf.entity_id().as_u64());
@@ -9774,13 +9794,15 @@ impl Render for Tty7App {
         // always draws them, so the strip goes into a plain row of the same
         // geometry instead — the row itself stays, since it holds the tabs,
         // the chrome tiles and the docked document's header.
+        let lead = title_bar_lead(cfg!(target_os = "macos"), rail);
         let title_bar =
             if window_controls_drawn(window.is_fullscreen()) || cfg!(target_os = "macos") {
                 // `TitleBar` pads its own fixed 80pt; the lead is ours, since
-                // it follows where the traffic lights are put.
+                // it follows where the traffic lights are put when the rail is
+                // collapsed, and starts flush with the terminal column when open.
                 TitleBar::new()
                     .h(px(TITLE_BAR_HEIGHT))
-                    .pl(px(TITLE_BAR_LEAD))
+                    .pl(px(lead))
                     .bg(cx.theme().transparent)
                     .border_color(cx.theme().transparent)
                     .child(strip)
@@ -9790,7 +9812,7 @@ impl Render for Tty7App {
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
-                    .pl(px(TITLE_BAR_LEAD))
+                    .pl(px(lead))
                     .title_strip_row(px(TITLE_BAR_BORDER), cx.theme().transparent)
                     .child(
                         div()

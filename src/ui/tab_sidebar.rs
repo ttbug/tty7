@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use crate::core::config::Config;
 use crate::core::group_key::{
-    AutoKey, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names, pinned_names,
-    place,
+    AutoKey, EntryWatch, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names,
+    pinned_names, place,
 };
 use crate::terminal::git_status::GitStatusCache;
 use crate::ui::app::{TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
@@ -464,11 +464,10 @@ fn header_name_avail(avail: f32, git_want: Option<f32>) -> f32 {
     }
 }
 
-fn agent_task_summary(
+pub(crate) fn agent_task_summary(
     view: &crate::ui::machine_mirror::TabView,
     title: Option<String>,
     session_title: Option<&str>,
-    home: Option<&Path>,
 ) -> Option<String> {
     use crate::ui::machine_mirror::TabLabel;
 
@@ -482,16 +481,10 @@ fn agent_task_summary(
         return session_title
             .filter(|title| !title.trim().is_empty())
             .map(|title| title.trim().to_string())
-            .or_else(|| {
-                view.cwd
-                    .as_deref()
-                    .map(|cwd| abbreviate_home(cwd, home).into_owned())
-            });
+            .or_else(|| Some(t(L10nKey::SessionNewTitle).to_string()));
     }
     if matches!(view.label(), TabLabel::Agent(_)) {
-        view.cwd
-            .as_deref()
-            .map(|cwd| abbreviate_home(cwd, home).into_owned())
+        Some(t(L10nKey::SessionNewTitle).to_string())
     } else {
         title
     }
@@ -1069,11 +1062,11 @@ impl Tty7App {
                 // else — and so the card has to be able to spell it back out.
                 let raw_title = self.full_tab_label(tab, Some(window), cx);
                 let raw_title = if agent.is_some() {
-                    let (view, home) = tab.label_view(Some(window), cx);
+                    let (view, _) = tab.label_view(Some(window), cx);
                     let session_title = tab
                         .title_leaf(Some(window), cx)
                         .and_then(|leaf| leaf.read(cx).agent_title().map(str::to_string));
-                    agent_task_summary(&view, raw_title, session_title.as_deref(), home.as_deref())
+                    agent_task_summary(&view, raw_title, session_title.as_deref())
                 } else {
                     raw_title
                 };
@@ -1932,7 +1925,7 @@ impl Tty7App {
                                 ),
                         )
                     })
-                    .when(pinned, |bar| {
+                    .when_some(pinned_id, |bar, id| {
                         let tip = if pinned_folder.is_some() {
                             L10nKey::SidebarPinnedFolderMark
                         } else {
@@ -1946,9 +1939,20 @@ impl Tty7App {
                                 .items_center()
                                 .justify_center()
                                 .size(px(row_metrics::HEADER_ACTION))
+                                .cursor_pointer()
                                 .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(t(tip)).build(window, cx)
+                                    gpui_component::tooltip::Tooltip::new(format!(
+                                        "{} · {}",
+                                        t(tip),
+                                        t(L10nKey::SidebarUnpinGroup),
+                                    ))
+                                    .build(window, cx)
                                 })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_group(id, cx);
+                                }))
                                 .child(
                                     div()
                                         .size(px(20.))
@@ -3292,6 +3296,11 @@ impl Tty7App {
             }
             group.folder = folder.map(|f| f.to_string_lossy().into_owned());
         });
+        for tab in &self.tabs {
+            if tab.group.get() == Some(id) {
+                tab.folder_watch.set(EntryWatch::baseline());
+            }
+        }
     }
 
     /// Ask for a folder for pinned group `id` with the system picker. Only
@@ -3348,6 +3357,7 @@ impl Tty7App {
             GroupKey::Auto(AutoKey::Repo(root)) => Some(root.clone()),
             GroupKey::Auto(AutoKey::SshHost(_)) => None,
         };
+        let has_folder = folder.is_some();
         match folder {
             Some(folder) => self.new_tab_at(folder, window, cx),
             None => self.new_tab(window, cx),
@@ -3355,12 +3365,34 @@ impl Tty7App {
         if self.tabs.len() == before {
             return;
         }
-        if let GroupKey::Pinned(id) = key
-            && let Some(tab) = self.tabs.get(self.active)
-        {
-            tab.group.set(Some(id));
-            self.save_session(cx);
+        self.seat_tab_in_group(self.active, key, has_folder, cx);
+    }
+
+    pub(crate) fn seat_tab_in_group(
+        &mut self,
+        index: usize,
+        key: GroupKey,
+        has_folder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        match key {
+            GroupKey::Pinned(id) => {
+                tab.group.set(Some(id));
+                if has_folder {
+                    tab.folder_watch.set(EntryWatch::at(Some(id)));
+                }
+            }
+            GroupKey::Auto(auto) => {
+                tab.group.set(None);
+                *tab.auto_group.borrow_mut() = Some(auto);
+                tab.folder_watch.set(EntryWatch::baseline());
+            }
         }
+        self.save_session(cx);
+        cx.notify();
     }
 
     /// Put the pinned groups in `order` — indices into the list as it stands.
@@ -3445,14 +3477,18 @@ impl Tty7App {
         self.edit_groups(cx, |groups| groups.toggle_folded(key));
     }
 
-    /// Rule 2: a tab whose cwd walks into a pinned folder joins that group.
+    /// Rule 2: a tab whose cwd walks into a pinned folder joins that group, and
+    /// a tab in a folder-backed pinned group whose cwd walks out of that folder
+    /// follows the new directory (another pinned folder, or back to auto
+    /// grouping).
     ///
     /// Run once per frame, before anything asks where a tab is drawn. Every
-    /// tab's [`EntryWatch`](crate::core::group_key::EntryWatch) is fed whether or not the tab is in a pinned group
-    /// — that is what lets a tab dragged out of a folder group while it is
-    /// still inside the folder stay out: the watch already knows it is
-    /// inside, so staying there is no entry. Only a tab not already kept in a
-    /// pinned group acts on an entry; a kept tab never leaves on its own.
+    /// tab's [`EntryWatch`](crate::core::group_key::EntryWatch) is fed whether
+    /// or not the tab is in a pinned group — that is what lets a tab dragged
+    /// out of a folder group while it is still inside the folder stay out, and
+    /// lets a tab placed in a folder group from outside stay put until it
+    /// enters and later leaves. Pure label groups (no folder) never leave on
+    /// their own.
     ///
     /// A tab is only looked at once its repo probe has answered. Before that
     /// the question "is it inside" has half an answer — the cwd without the
@@ -3498,14 +3534,20 @@ impl Tty7App {
             };
             let inside = self.sidebar_groups.folder_for(Some(cwd), home.as_deref());
             let mut watch = tab.folder_watch.get();
-            let entered = watch.observe(inside);
+            let transition = watch.observe_change(inside);
             tab.folder_watch.set(watch);
-            let kept = tab
-                .group
-                .get()
-                .is_some_and(|g| self.sidebar_groups.contains(g));
-            if let Some(id) = entered
-                && !kept
+            let current = tab.group.get().filter(|g| self.sidebar_groups.contains(*g));
+            if let Some(left) = transition.left
+                && current == Some(left)
+                && self
+                    .sidebar_groups
+                    .get(left)
+                    .is_some_and(|g| g.folder.is_some())
+            {
+                tab.group.set(transition.entered);
+                joined = true;
+            } else if let Some(id) = transition.entered
+                && current.is_none()
             {
                 tab.group.set(Some(id));
                 joined = true;
@@ -3628,6 +3670,7 @@ impl Tty7App {
         });
         SpawnPlace {
             group: kept.or(entered),
+            entered,
             auto: auto_key(None, cwd, known),
         }
     }
@@ -3756,6 +3799,7 @@ fn auto_header_menu(
 /// [`Tty7App::spawn_group`].
 pub(crate) struct SpawnPlace {
     group: Option<GroupId>,
+    entered: Option<GroupId>,
     auto: Option<Option<AutoKey>>,
 }
 
@@ -3773,6 +3817,9 @@ impl SpawnPlace {
     pub(crate) fn seat(&self, tab: &Tab) {
         if let Some(id) = self.group {
             tab.group.set(Some(id));
+            if self.entered == Some(id) {
+                tab.folder_watch.set(EntryWatch::at(Some(id)));
+            }
         }
         if let Some(auto) = &self.auto {
             *tab.auto_group.borrow_mut() = auto.clone();
@@ -4862,15 +4909,14 @@ mod fold_tests {
         });
     }
 
-    /// The pin on a folder group's header is a mark, not a button. It used to
-    /// unpin on one click, with no undo, and it looks like status; a stray
-    /// click scattered the folder's tabs back into auto groups. Unpinning
-    /// lives in the header's menu now.
+    /// Clicking a pinned folder's pin returns its tabs to auto grouping,
+    /// without closing them or folding the resulting auto group.
     #[gpui::test]
-    fn clicking_a_folder_groups_pin_keeps_it_pinned(cx: &mut TestAppContext) {
+    fn clicking_a_folder_groups_pin_unpins_without_closing_or_folding(cx: &mut TestAppContext) {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
 
         let kept = app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 0, "/w/kept/src", "/w/kept", cx);
             let kept = folder(app, "/w/kept", cx);
             app.set_tab_group(0, Some(kept), cx);
             cx.notify();
@@ -4886,15 +4932,49 @@ mod fold_tests {
 
         app.update(&mut vcx, |app, cx| {
             assert!(
-                app.sidebar_groups.pinned.iter().any(|g| g.id == kept),
-                "a click on the pin did not unpin the group"
+                !app.sidebar_groups.pinned.iter().any(|g| g.id == kept),
+                "clicking the pin unpins the group"
             );
-            assert_eq!(
-                app.tabs[0].group.get(),
-                Some(kept),
-                "and the tab is still kept"
+            assert_eq!(app.tabs.len(), 1, "the session is not closed");
+            assert_eq!(app.tabs[0].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/kept"));
+            assert!(
+                app.sidebar_groups.auto_collapsed.is_empty(),
+                "the pin click does not fold the group"
             );
-            assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(kept)));
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_a_groups_pin_twice_returns_to_auto_grouping(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        app.update(&mut vcx, |app, cx| {
+            plant_repo(app, 0, "/w/kept", "/w/kept", cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let pin = vcx
+            .debug_bounds("sidebar-group-pin-0")
+            .expect("auto group pin");
+        vcx.simulate_click(pin.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.sidebar_groups.pinned.len(), 1);
+            assert!(!app.sidebar_groups.pinned[0].collapsed);
+        });
+
+        let pin = vcx
+            .debug_bounds("sidebar-group-pin-mark")
+            .expect("pinned group pin");
+        vcx.simulate_click(pin.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, cx| {
+            assert!(app.sidebar_groups.pinned.is_empty());
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(app.tabs[0].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/kept"));
+            assert!(app.sidebar_groups.auto_collapsed.is_empty());
         });
     }
 
@@ -5542,6 +5622,152 @@ mod fold_tests {
             }
         });
     }
+
+    #[gpui::test]
+    fn leaving_a_pinned_folder_follows_the_new_directory_or_target_folder(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+
+        app.update(&mut vcx, |app, cx| {
+            let alpha = folder(app, "/w/alpha", cx);
+            let beta = folder(app, "/w/beta", cx);
+
+            // Immediate `cd` right after spawning inside a pinned folder, before
+            // the first settled frame in `/w/alpha`.
+            let place = app.spawn_group(Some(Path::new("/w/alpha/sub")), cx);
+            place.seat(&app.tabs[1]);
+            assert_eq!(app.tabs[1].group.get(), Some(alpha));
+            plant_plain(app, 1, "/w/else", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[1].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[1], repo("/w/else"));
+
+            // Settled inside `/w/alpha`, then `cd` outside to a repo, into
+            // another pinned folder, and back across pinned folders.
+            plant_repo(app, 0, "/w/alpha/sub", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+
+            plant_repo(app, 0, "/w/gamma/src", "/w/gamma", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/gamma"));
+
+            plant_repo(app, 0, "/w/beta/src", "/w/beta", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(beta));
+
+            plant_repo(app, 0, "/w/alpha/src", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+            assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(alpha)));
+        });
+    }
+
+    #[gpui::test]
+    fn a_tab_in_a_label_group_stays_put_when_cding_out_of_a_pinned_folder(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        app.update(&mut vcx, |app, cx| {
+            let work = label(app, "work", cx);
+            folder(app, "/w/alpha", cx);
+            app.set_tab_group(0, Some(work), cx);
+            plant_repo(app, 0, "/w/alpha/sub", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(work));
+
+            plant_plain(app, 0, "/w/else", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(work));
+            assert_eq!(app.sidebar_group_keys(cx)[0], Some(GroupKey::Pinned(work)));
+        });
+    }
+
+    #[gpui::test]
+    fn a_tab_manually_placed_in_a_folder_group_from_outside_stays_until_it_enters_and_leaves(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        app.update(&mut vcx, |app, cx| {
+            let alpha = folder(app, "/w/alpha", cx);
+            plant_plain(app, 0, "/w/else", cx);
+            app.settle_sidebar_groups(cx);
+
+            app.set_tab_group(0, Some(alpha), cx);
+            app.settle_sidebar_groups(cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(
+                app.tabs[0].group.get(),
+                Some(alpha),
+                "a manually placed external tab is not kicked out before entering"
+            );
+
+            plant_repo(app, 0, "/w/alpha/sub", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+
+            plant_plain(app, 0, "/w/other", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[0], repo("/w/other"));
+        });
+    }
+
+    #[gpui::test]
+    fn clearing_a_pinned_groups_folder_keeps_existing_tabs_in_it_after_settling(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+
+        app.update(&mut vcx, |app, cx| {
+            let alpha = folder(app, "/w/alpha", cx);
+            plant_repo(app, 0, "/w/alpha/sub", "/w/alpha", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+
+            app.set_group_folder(alpha, None, cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+
+            plant_plain(app, 0, "/w/else", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.tabs[0].group.get(), Some(alpha));
+        });
+    }
+
+    #[gpui::test]
+    fn seating_a_new_tab_in_an_auto_group_clears_inherited_pinned_group_and_follows_cd(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+
+        app.update(&mut vcx, |app, cx| {
+            let alpha = folder(app, "/w/alpha", cx);
+            app.set_tab_group(0, Some(alpha), cx);
+            app.active = 0;
+
+            let beta = PathBuf::from("/w/beta");
+            let place = app.spawn_group(Some(&beta), cx);
+            place.seat(&app.tabs[1]);
+            assert_eq!(
+                app.tabs[1].group.get(),
+                Some(alpha),
+                "spawn_group inherits the active tab's pinned group"
+            );
+
+            app.seat_tab_in_group(1, GroupKey::Auto(AutoKey::Repo(beta)), true, cx);
+            assert_eq!(app.tabs[1].group.get(), None);
+            assert_eq!(app.sidebar_group_keys(cx)[1], repo("/w/beta"));
+
+            plant_plain(app, 1, "/w/beta", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.sidebar_group_keys(cx)[1], repo("/w/beta"));
+
+            plant_plain(app, 1, "/w/gamma", cx);
+            app.settle_sidebar_groups(cx);
+            assert_eq!(app.sidebar_group_keys(cx)[1], repo("/w/gamma"));
+        });
+    }
 }
 
 #[cfg(test)]
@@ -5591,13 +5817,8 @@ mod tests {
             panes: 1,
         };
         assert_eq!(
-            agent_task_summary(
-                &view,
-                view.osc_title.clone(),
-                None,
-                Some(Path::new("/home/test"))
-            ),
-            Some("~/project".into()),
+            agent_task_summary(&view, view.osc_title.clone(), None),
+            Some(t(L10nKey::SessionNewTitle).into()),
         );
     }
 
@@ -5618,39 +5839,24 @@ mod tests {
             panes: 1,
         };
         assert_eq!(
-            agent_task_summary(
-                &view,
-                Some("Codex".into()),
-                None,
-                Some(Path::new("/home/test"))
-            ),
-            Some("~/project".into()),
+            agent_task_summary(&view, Some("Codex".into()), None),
+            Some(t(L10nKey::SessionNewTitle).into()),
         );
         view.cwd = None;
         assert_eq!(
-            agent_task_summary(&view, Some("Codex".into()), None, None),
-            None
+            agent_task_summary(&view, Some("Codex".into()), None),
+            Some(t(L10nKey::SessionNewTitle).into())
         );
 
         view.osc_title = Some("Fix sidebar layout".into());
         assert_eq!(
-            agent_task_summary(
-                &view,
-                view.osc_title.clone(),
-                Some("Generated task name"),
-                None
-            ),
+            agent_task_summary(&view, view.osc_title.clone(), Some("Generated task name")),
             Some("Generated task name".into()),
         );
         // An explicit name remains a task title even when it names the agent.
         view.name = Some("Codex".into());
         assert_eq!(
-            agent_task_summary(
-                &view,
-                Some("Codex".into()),
-                Some("Generated task name"),
-                None
-            ),
+            agent_task_summary(&view, Some("Codex".into()), Some("Generated task name")),
             Some("Codex".into()),
         );
     }
@@ -5669,20 +5875,34 @@ mod tests {
             live: true,
             panes: 1,
         };
-        for agent in [CLIAgent::Codex, CLIAgent::Claude, CLIAgent::OpenCode] {
+        for agent in [
+            CLIAgent::Codex,
+            CLIAgent::Claude,
+            CLIAgent::OpenCode,
+            CLIAgent::Antigravity,
+        ] {
             view.agent = Some(agent);
+            view.osc_title = Some(
+                if agent == CLIAgent::Antigravity {
+                    "agy"
+                } else {
+                    "agent status"
+                }
+                .into(),
+            );
             assert_eq!(
-                agent_task_summary(&view, view.osc_title.clone(), Some("Fix login"), None),
+                agent_task_summary(&view, view.osc_title.clone(), Some("Fix login")),
                 Some("Fix login".into()),
             );
             assert_eq!(
-                agent_task_summary(&view, view.osc_title.clone(), Some("  "), None),
-                Some("/repo".into()),
+                agent_task_summary(&view, view.osc_title.clone(), Some("  ")),
+                Some(t(L10nKey::SessionNewTitle).into()),
             );
         }
+        view.osc_title = Some("agent status".into());
         view.agent = Some(CLIAgent::CommandCode);
         assert_eq!(
-            agent_task_summary(&view, view.osc_title.clone(), None, None),
+            agent_task_summary(&view, view.osc_title.clone(), None),
             Some("agent status".into()),
         );
     }

@@ -287,6 +287,8 @@ fn build_hook_body(agent: &str, event: &str, stdin_json: &str) -> String {
     }
     if agent == "claude" {
         claude_readout(event, &payload, &mut body);
+    } else if agent == "codex" {
+        codex_readout(event, &payload, &mut body);
     }
     if let Some(prompt) =
         crate::core::pending_prompt::from_hook_payload(event, &payload, fresh_prompt_id)
@@ -385,6 +387,205 @@ fn claude_readout(event: &str, payload: &serde_json::Value, body: &mut serde_jso
     if let Some(effort) = effort {
         body["effort"] = effort.into();
     }
+}
+
+fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn codex_config_dir() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".codex")))
+}
+
+/// What Codex says about its current model and reasoning effort.
+fn codex_readout(event: &str, payload: &serde_json::Value, body: &mut serde_json::Value) {
+    let codex_home = codex_config_dir();
+    codex_readout_with_home(event, payload, codex_home.as_deref(), body);
+}
+
+fn codex_readout_with_home(
+    event: &str,
+    payload: &serde_json::Value,
+    codex_home: Option<&Path>,
+    body: &mut serde_json::Value,
+) {
+    let mut model = non_empty_str(payload.get("model"));
+    let mut effort = non_empty_str(payload.get("effort"))
+        .or_else(|| non_empty_str(payload.get("effort").and_then(|e| e.get("level"))))
+        .or_else(|| non_empty_str(payload.get("reasoning_effort")))
+        .or_else(|| non_empty_str(payload.get("model_reasoning_effort")));
+
+    if model.is_none() || effort.is_none() {
+        let rollout = non_empty_str(payload.get("transcript_path"))
+            .map(PathBuf::from)
+            .or_else(|| {
+                let home = codex_home?;
+                let session_id = non_empty_str(body.get("session_id"))?;
+                find_codex_rollout(&home.join("sessions"), &format!("-{session_id}"), 0)
+            });
+        if let Some((turn_model, turn_effort)) = rollout
+            .as_deref()
+            .and_then(|path| transcript_tail(path, &mut None))
+            .and_then(|tail| codex_latest_turn_context(&tail))
+        {
+            if model.is_none() {
+                model = turn_model;
+            }
+            if effort.is_none() {
+                effort = turn_effort;
+            }
+        }
+    }
+
+    if event == "session-start"
+        && (model.is_none() || effort.is_none())
+        && let Some(home) = codex_home
+        && let Some((cfg_model, cfg_effort)) = read_codex_config_defaults(&home.join("config.toml"))
+    {
+        if model.is_none() {
+            model = cfg_model;
+        }
+        if effort.is_none() {
+            effort = cfg_effort;
+        }
+    }
+
+    if let Some(model) = model {
+        body["model"] = model.into();
+    }
+    if let Some(effort) = effort {
+        body["effort"] = effort.into();
+    }
+}
+
+fn find_codex_rollout(dir: &Path, suffix: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 4 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_file() {
+            let name = path.file_name().and_then(|n| n.to_str());
+            let stem = path.file_stem().and_then(|s| s.to_str());
+            let ext = path.extension().and_then(|e| e.to_str());
+            if name.is_some_and(|n| n.starts_with("rollout-"))
+                && ext == Some("jsonl")
+                && stem.is_some_and(|s| s.ends_with(suffix))
+            {
+                return Some(path);
+            }
+        } else if file_type.is_dir()
+            && depth < 4
+            && let Some(found) = find_codex_rollout(&path, suffix, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn codex_latest_turn_context(tail: &str) -> Option<(Option<String>, Option<String>)> {
+    for line in tail.lines().rev() {
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if record.get("type").and_then(|t| t.as_str()) != Some("turn_context") {
+            continue;
+        }
+        let Some(p) = record.get("payload") else {
+            continue;
+        };
+        let model = non_empty_str(p.get("model"));
+        let effort = non_empty_str(p.get("effort"))
+            .or_else(|| non_empty_str(p.get("reasoning_effort")))
+            .or_else(|| non_empty_str(p.pointer("/collaboration_mode/settings/reasoning_effort")));
+        return Some((model, effort));
+    }
+    None
+}
+
+fn strip_toml_inline_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if q == '"' && !escaped && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if !escaped && ch == q {
+                quote = None;
+            }
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })?;
+    let val = inner.trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+fn read_codex_config_defaults(path: &Path) -> Option<(Option<String>, Option<String>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > MAX_CONFIG_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_CONFIG_BYTES).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+
+    let mut model = None;
+    let mut effort = None;
+    for raw_line in text.lines() {
+        let line = strip_toml_inline_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "model" if model.is_none() => model = parse_toml_string(val),
+            "model_reasoning_effort" if effort.is_none() => effort = parse_toml_string(val),
+            _ => {}
+        }
+        if model.is_some() && effort.is_some() {
+            break;
+        }
+    }
+    (model.is_some() || effort.is_some()).then_some((model, effort))
 }
 
 /// The effort level Claude's settings give a model: the one set for that
@@ -3619,6 +3820,130 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ev.readout, Default::default());
+    }
+
+    #[test]
+    fn codex_readout_reads_direct_payload_model_and_effort() {
+        let mut body = serde_json::json!({ "v": 1, "agent": "codex", "event": "prompt-submit" });
+        let payload = serde_json::json!({
+            "model": "gpt-5.4",
+            "reasoning_effort": "high",
+            "permission_mode": "plan",
+        });
+        codex_readout_with_home("prompt-submit", &payload, None, &mut body);
+        assert_eq!(body.get("model").and_then(|v| v.as_str()), Some("gpt-5.4"));
+        assert_eq!(body.get("effort").and_then(|v| v.as_str()), Some("high"));
+        assert!(body.get("permission_mode").is_none());
+
+        let mut body_obj = serde_json::json!({ "v": 1, "agent": "codex", "event": "stop" });
+        let payload_obj = serde_json::json!({
+            "model": "gpt-5.4",
+            "effort": { "level": "xhigh" },
+        });
+        codex_readout_with_home("stop", &payload_obj, None, &mut body_obj);
+        assert_eq!(
+            body_obj.get("effort").and_then(|v| v.as_str()),
+            Some("xhigh")
+        );
+    }
+
+    #[test]
+    fn codex_readout_uses_latest_rollout_turn_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let rollout_dir = dir.path().join("sessions/2026/12/01");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout = rollout_dir.join("rollout-2026-12-01T10-00-00-abc-123.jsonl");
+        std::fs::write(
+            &rollout,
+            concat!(
+                r#"{"type":"turn_context","payload":{"model":"gpt-5.1","effort":"low"}}"#,
+                "\n",
+                r#"{"type":"turn_context","payload":{"model":"gpt-5.4","collaboration_mode":{"settings":{"reasoning_effort":"xhigh"}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let mut body = serde_json::json!({
+            "v": 1,
+            "agent": "codex",
+            "event": "stop",
+            "session_id": "abc-123",
+        });
+        codex_readout_with_home("stop", &serde_json::json!({}), Some(dir.path()), &mut body);
+        assert_eq!(body.get("model").and_then(|v| v.as_str()), Some("gpt-5.4"));
+        assert_eq!(body.get("effort").and_then(|v| v.as_str()), Some("xhigh"));
+    }
+
+    #[test]
+    fn codex_readout_falls_back_to_top_level_config_only_on_session_start() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"
+# top-level defaults
+model = "gpt-5.4" # inline comment
+model_reasoning_effort = 'high'
+
+[profiles.fast]
+model = "gpt-5.1-mini"
+model_reasoning_effort = "low"
+"#,
+        )
+        .unwrap();
+
+        let mut start_body = serde_json::json!({
+            "v": 1,
+            "agent": "codex",
+            "event": "session-start",
+            "session_id": "missing-rollout",
+        });
+        codex_readout_with_home(
+            "session-start",
+            &serde_json::json!({}),
+            Some(dir.path()),
+            &mut start_body,
+        );
+        assert_eq!(
+            start_body.get("model").and_then(|v| v.as_str()),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            start_body.get("effort").and_then(|v| v.as_str()),
+            Some("high")
+        );
+
+        let mut stop_body = serde_json::json!({
+            "v": 1,
+            "agent": "codex",
+            "event": "stop",
+            "session_id": "missing-rollout",
+        });
+        codex_readout_with_home(
+            "stop",
+            &serde_json::json!({}),
+            Some(dir.path()),
+            &mut stop_body,
+        );
+        assert!(stop_body.get("model").is_none());
+        assert!(stop_body.get("effort").is_none());
+    }
+
+    #[test]
+    fn codex_config_ignores_keys_after_section_header() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            r#"
+[profiles.foo]
+model = "gpt-5.1-mini"
+model_reasoning_effort = "low"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_codex_config_defaults(&dir.path().join("config.toml")),
+            None
+        );
     }
 
     /// The exhaustive match keeps every detected agent mapped; this keeps the
