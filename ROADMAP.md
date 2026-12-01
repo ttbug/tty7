@@ -6,6 +6,7 @@
 
 ## 已完成
 
+- 已构建包含当前合并结果的 Apple Silicon DMG／updater ZIP，输出至 `dist/local-20261201-merged/`，保留旧产物及本次 staging。镜像 CRC、只读挂载安装入口、版本、ad-hoc 签名、三个 arm64 二进制与 release UUID 比对及 ZIP 完整性通过；真实桌面联调待确认。
 - 已解决当前分支合并 `6ffcabb2` 时的 `ROADMAP.md` 冲突，保留双方的进度与验证记录；自动合并后的核心、侧边栏和顶栏相关测试及桌面端／server 编译通过，真实桌面联调仍待确认。
 - 已构建包含新品牌标识和增强彗星拖尾的 Apple Silicon DMG／updater ZIP，输出至 `dist/local-20261130-xview-logo/`，旧产物及 staging 保留。镜像 CRC、只读挂载入口、版本、ad-hoc 签名、三个 arm64 二进制与 release UUID 比对、ZIP 完整性通过；桌面视觉效果待确认。
 - 侧边栏品牌区按确认的概念图接入原创 X／终端提示符标识：两层 SVG 使用主题强调色与低透明度分支，32px 图形与右侧左对齐的品牌名、副标题组成整体；保留原有弧线和多语言文案。侧边栏 66 项测试、主程序编译、格式与差异检查通过；桌面实际观感、深浅主题及窄宽度的品牌区视觉效果待确认，未重新打包。
@@ -96,6 +97,7 @@
 
 ## 最近验证
 
+- 2026-12-01 合并结果本地打包：主程序与 updater 的 locked 离线 release 构建通过；DMG 为 38610556 bytes，SHA-256 `e9ed0e6edd4eb912a0d783d318ee0ee6b17ccfab2f431db77006fa94dc369519`；ZIP 为 33673781 bytes，SHA-256 `f62abdee73230bfb1b98272e5adea8a7e4e2d3ac1c3fde78c26bab7d397bc935`。DMG CRC、只读挂载入口、版本 26.10.0、严格签名、三个 thin arm64 可执行文件与 release UUID 比对及 ZIP 完整性通过，挂载已卸载。镜像创建和挂载因沙箱设备不可用在沙箱外执行；ad-hoc 签名、未公证，仅供本机测试。
 - 2026-12-01 合并冲突验证：`cargo fmt --all --check`、`cargo check -p tty7 -p tty7-server --offline`、核心相关测试（368 passed）、侧边栏／顶栏／国际化／Agent 标题测试（142 passed）及 `git diff --check` 通过；存在既有未使用函数、链接器 unwind 和依赖未来兼容性警告，未进行真实桌面联调。
 - 2026-11-30 新品牌标识本地打包：release 主程序与 updater 离线构建通过；DMG 为 38590622 bytes，SHA-256 `2d65c94bc0bcf69408ada494c5f49ba41e0a41e4b9ebcf2847479da5090217bc`；ZIP 为 33636091 bytes，SHA-256 `b3e0f9ec00ee3aa8c1a580aa542486a7e6201700b0b578debec46227585d7262`。DMG CRC VALID、只读挂载入口、版本 26.10.0、严格签名和三个 thin arm64 可执行文件与 release UUID 比对通过，ZIP 完整性通过；挂载已卸载。镜像创建和挂载因沙箱设备不可用在沙箱外执行；采用 ad-hoc 签名、未公证，仅供本机测试。
 - 2026-11-30 侧边栏品牌标识：`cargo test --bin tty7-app --offline -- ui::tab_sidebar::`（66 passed）、`cargo check -p tty7 --offline`、`cargo fmt --check` 和 `git diff --check` 通过；仅有既有未使用函数、测试链接器 unwind 和依赖未来兼容性提示。尚未启动桌面窗口核验新标识与副标题排版。
