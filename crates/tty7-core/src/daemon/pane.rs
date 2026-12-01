@@ -2737,6 +2737,9 @@ impl DaemonPane {
             runs_codex: st.alive && st.agent == Some(agent),
             cwd: st.cwd.clone(),
             session: st.agent_session.as_ref().and_then(|s| s.session_id.clone()),
+            title: (agent == crate::core::cli_agent::CLIAgent::Codex)
+                .then(|| st.osc_title.clone())
+                .flatten(),
         }
     }
 
@@ -3981,13 +3984,14 @@ fn owns_detached_report(
 }
 
 /// A pane as a Codex hook report sees it: whether Codex runs in it, where,
-/// and which session it last reported.
+/// which session it last reported, and Codex's current terminal title.
 #[derive(Debug, Clone)]
 pub struct CodexCandidate {
     pub pane: u64,
     pub runs_codex: bool,
     pub cwd: Option<PathBuf>,
     pub session: Option<String>,
+    pub title: Option<String>,
 }
 
 /// The pane a Codex hook's report belongs to.
@@ -4007,6 +4011,9 @@ pub struct CodexCandidate {
 /// With no named pane (`0`), only a known session or one fresh pane in the
 /// reported directory can own it: an app-server started outside tty7 must
 /// not borrow another directory or replace an unrelated session.
+/// A unique session UUID in Codex's live status title can replace a stale
+/// binding in the reported directory. A conflicting title rules a pane out,
+/// including for late reports from the session it used to run.
 ///
 /// jcode is built the same way — its sessions share one background server
 /// that runs every session's hooks with the environment of whichever client
@@ -4019,7 +4026,25 @@ pub fn codex_report_target(
     cwd: Option<&Path>,
     cleared: bool,
 ) -> Option<u64> {
-    let codex = || panes.iter().filter(|p| p.runs_codex);
+    let title_matches = |pane: &CodexCandidate| {
+        let prefix =
+            crate::core::agent_history::codex_title_session_prefix(pane.title.as_deref()?)?;
+        Some(session.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok() && id.starts_with(prefix)))
+    };
+    let codex = || {
+        panes
+            .iter()
+            .filter(|p| p.runs_codex && title_matches(p) != Some(false))
+    };
+    let mut titled = codex().filter(|p| {
+        title_matches(p) == Some(true)
+            && cwd
+                .zip(p.cwd.as_deref())
+                .is_some_and(|(cwd, c)| same_dir(c, cwd))
+    });
+    if let Some(owner) = titled.next() {
+        return titled.next().is_none().then_some(owner.pane);
+    }
     if let Some(session) = session
         && let Some(owner) = codex().find(|p| p.session.as_deref() == Some(session))
     {
@@ -4684,6 +4709,7 @@ mod tests {
             runs_codex: codex,
             cwd: Some(PathBuf::from(cwd)),
             session: session.map(str::to_string),
+            title: None,
         };
         let panes = [
             pane(1, true, "/work/a", Some("s-a")),
@@ -4762,6 +4788,7 @@ mod tests {
             runs_codex: true,
             cwd: Some(PathBuf::from("/work/a")),
             session: None,
+            title: None,
         };
         let target = |panes: &[CodexCandidate], session, cwd: Option<&str>| {
             codex_report_target(panes, 0, session, cwd.map(Path::new), false)
@@ -4804,6 +4831,106 @@ mod tests {
             target(&[bound], Some("outside"), Some("/work/a")),
             None,
             "an outside session must not replace a pane's known session"
+        );
+    }
+
+    #[test]
+    fn a_codex_status_title_identifies_a_replaced_session_without_a_named_pane() {
+        let session = "01a230d5-9724-7163-a84c-da9ea3698270";
+        let old = "01a22f16-d2ed-7283-ab84-4e5bf550c850";
+        let mut panes = vec![CodexCandidate {
+            pane: 815,
+            runs_codex: true,
+            cwd: Some(PathBuf::from("/work/tty7")),
+            session: Some(old.into()),
+            title: Some("codex | tty7 | Working | 01a230d5-9724-7163-a84c-da9ea...".into()),
+        }];
+        let target = |panes: &[CodexCandidate], id| {
+            codex_report_target(panes, 0, Some(id), Some(Path::new("/work/tty7")), false)
+        };
+        assert_eq!(target(&panes, session), Some(815));
+        assert_eq!(
+            target(&panes, old),
+            None,
+            "the title supersedes the old binding"
+        );
+
+        panes.push(CodexCandidate {
+            pane: 816,
+            session: Some("another-session".into()),
+            title: None,
+            ..panes[0].clone()
+        });
+        assert_eq!(
+            target(&panes, session),
+            Some(815),
+            "the directory alone is ambiguous"
+        );
+
+        // A stale binding elsewhere must not steal the current title's event.
+        panes[1].session = Some(session.into());
+        assert_eq!(target(&panes, session), Some(815));
+    }
+
+    #[test]
+    fn codex_title_routing_rejects_ambiguous_or_unrelated_reports() {
+        let session = "01a230d5-9724-7163-a84c-da9ea3698270";
+        let pane = CodexCandidate {
+            pane: 815,
+            runs_codex: true,
+            cwd: Some(PathBuf::from("/work/tty7")),
+            session: Some("old".into()),
+            title: Some(format!("codex | tty7 | Working | {session}")),
+        };
+        assert_eq!(
+            codex_report_target(
+                &[pane.clone()],
+                0,
+                Some(session),
+                Some(Path::new("/elsewhere")),
+                false
+            ),
+            None,
+        );
+        let twin = CodexCandidate {
+            pane: 816,
+            ..pane.clone()
+        };
+        assert_eq!(
+            codex_report_target(
+                &[pane.clone(), twin],
+                815,
+                Some(session),
+                Some(Path::new("/work/tty7")),
+                false
+            ),
+            None,
+            "even a named pane cannot break a title identity collision",
+        );
+        let mut fresh = pane.clone();
+        fresh.session = None;
+        assert_eq!(
+            codex_report_target(
+                &[fresh],
+                0,
+                Some("outside"),
+                Some(Path::new("/work/tty7")),
+                false
+            ),
+            None,
+            "a titled pane is not available for an unrelated session",
+        );
+        let mut malformed = pane;
+        malformed.title = Some("codex | tty7 | Working | not-a-uuid...".into());
+        assert_eq!(
+            codex_report_target(
+                &[malformed],
+                0,
+                Some(session),
+                Some(Path::new("/work/tty7")),
+                false
+            ),
+            None,
         );
     }
 

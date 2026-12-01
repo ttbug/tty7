@@ -149,7 +149,7 @@ pub(crate) fn recover_codex_sessions(
     changed
 }
 
-fn codex_title_session_prefix(title: &str) -> Option<&str> {
+pub(crate) fn codex_title_session_prefix(title: &str) -> Option<&str> {
     let mut fields = title.split('|').map(str::trim);
     if !fields.next()?.eq_ignore_ascii_case("codex")
         || fields.next()?.is_empty()

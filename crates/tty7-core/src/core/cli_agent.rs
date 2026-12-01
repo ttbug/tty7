@@ -1322,6 +1322,10 @@ impl AgentSessionState {
         }
         self.rich = true;
         let guessed = std::mem::take(&mut self.inferred);
+        let session_changed = ev
+            .session_id
+            .as_ref()
+            .is_some_and(|id| self.session_id.as_ref() != Some(id));
         if let Some(id) = &ev.session_id {
             self.session_id = Some(id.clone());
         }
@@ -1361,7 +1365,14 @@ impl AgentSessionState {
             }
             AgentEventKind::ToolComplete => {
                 self.activity = self.activity.wrapping_add(1);
-                if self.status == AgentStatus::Waiting || guessed {
+                if self.status == AgentStatus::Waiting
+                    || guessed
+                    // The first hook after Codex changes sessions can be a
+                    // tool report. It must not inherit the old turn's Done;
+                    // a late tool from that same finished turn still does.
+                    || (ev.agent == Some(CLIAgent::Codex)
+                        && (session_changed || self.status == AgentStatus::Idle))
+                {
                     self.status = AgentStatus::Working;
                     self.message = None;
                 }
@@ -2140,6 +2151,37 @@ mod tests {
             parse_agent_event(b"777;notify;tty7://cli-agent;{oops"),
             None
         );
+    }
+
+    #[test]
+    fn a_codex_tool_from_a_new_session_does_not_inherit_done() {
+        let event = |kind, id: &str| AgentEvent {
+            agent: Some(CLIAgent::Codex),
+            kind,
+            session_id: Some(id.into()),
+            message: None,
+            cwd: None,
+            source: None,
+            readout: Default::default(),
+            prompt: None,
+        };
+        for initial in [AgentStatus::Idle, AgentStatus::Done] {
+            let mut state = AgentSessionState {
+                session_id: Some("old-session".into()),
+                status: initial,
+                ..Default::default()
+            };
+            state.apply_event(&event(AgentEventKind::ToolComplete, "new-session"));
+            assert_eq!(state.status, AgentStatus::Working, "{initial:?}");
+            assert_eq!(state.session_id.as_deref(), Some("new-session"));
+            state.apply_event(&event(AgentEventKind::Stop, "new-session"));
+            state.apply_event(&event(AgentEventKind::ToolComplete, "new-session"));
+            assert_eq!(
+                state.status,
+                AgentStatus::Done,
+                "a late tool stays finished"
+            );
+        }
     }
 
     #[test]

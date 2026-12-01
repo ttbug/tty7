@@ -110,6 +110,88 @@ fn carries_the_sequence(output: &[u8]) -> bool {
 }
 
 #[test]
+fn a_codex_report_without_pane_env_rebinds_the_live_title_and_updates_status() {
+    let daemon = Daemon::start();
+    let old = "01a22f16-d2ed-7283-ab84-4e5bf550c850";
+    let current = "01a230d5-9724-7163-a84c-da9ea3698270";
+    let stopped = format!(r#"{{"v":1,"agent":"codex","event":"stop","session_id":"{old}"}}"#);
+    let script = format!(
+        "printf '\\033]777;notify;tty7://cli-agent;%s\\007' '{stopped}'; \
+         printf '\\033]0;codex | tty7 | Working | 01a230d5-9724-7163-a84c-da9ea...\\007'; \
+         echo title_ready; read -r line"
+    );
+    let command = format!(
+        "exec -a codex /bin/bash -c {}",
+        tty7_core::core::shell_quote::quote_for_shell(&script, Some("/bin/bash")),
+    );
+    let mut pane = daemon
+        .panes()
+        .spawn(
+            Some(PathBuf::from("/tmp")),
+            WinSize {
+                cols: 100,
+                rows: 30,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            Some(ShellSpec {
+                program: "/bin/bash".into(),
+                args: vec!["-c".into(), command],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+    pane.set_recv_timeout(Some(STREAM_WITHIN)).unwrap();
+    let mut output = Vec::new();
+    let mut saw_done = false;
+    while !output.windows(11).any(|w| w == b"title_ready") || !saw_done {
+        match pane.recv().unwrap() {
+            DaemonMsg::Output(bytes) | DaemonMsg::Snapshot(bytes) => output.extend(bytes),
+            DaemonMsg::AgentStatus(Some(s)) => saw_done |= s.status == AgentStatus::Done,
+            _ => {}
+        }
+    }
+    assert!(saw_done, "the old session was completed before replacement");
+    let event = |kind: &str, id: &str| {
+        format!(r#"{{"v":1,"agent":"codex","event":"{kind}","session_id":"{id}","cwd":"/tmp"}}"#)
+    };
+    // Neither a pane id nor a hook process descended from the pane is supplied.
+    daemon
+        .panes()
+        .report_agent_event(0, std::process::id(), &event("tool-complete", current))
+        .unwrap();
+    loop {
+        if let DaemonMsg::AgentStatus(Some(state)) = pane.recv().unwrap()
+            && state.session_id.as_deref() == Some(current)
+        {
+            assert_eq!(state.status, AgentStatus::Working);
+            break;
+        }
+    }
+    assert!(
+        daemon
+            .panes()
+            .report_agent_event(0, std::process::id(), &event("stop", old))
+            .is_err()
+    );
+    daemon
+        .panes()
+        .report_agent_event(0, std::process::id(), &event("stop", current))
+        .unwrap();
+    loop {
+        if let DaemonMsg::AgentStatus(Some(state)) = pane.recv().unwrap()
+            && state.session_id.as_deref() == Some(current)
+        {
+            assert_eq!(state.status, AgentStatus::Done);
+            break;
+        }
+    }
+    let _ = pane.kill();
+}
+
+#[test]
 fn a_hook_reports_over_the_socket_and_leaves_the_tty_alone() {
     let (output, status) = run_hook("");
     assert_eq!(status, Some(AgentStatus::Working));
