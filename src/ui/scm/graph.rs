@@ -614,7 +614,8 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.scm.graph.expanded {
+        let standalone = self.right_panel_tab == crate::core::config::RightPanelTab::GitGraph;
+        if !standalone && !self.scm.graph.expanded {
             // Folded, the section is one line — but it keeps the rule above it,
             // or it reads as the last row of the file list rather than as a
             // section of its own. It is also the last thing in the window, so
@@ -653,25 +654,35 @@ impl Tty7App {
             Some(page) if page.commits.is_empty() => {
                 self.panel_empty(t(L10nKey::ScmGraphEmpty), None, cx)
             }
-            Some(page) => self.graph_body(repo, &page, query.as_deref(), height, cx),
+            Some(page) => self.graph_body(
+                repo,
+                &page,
+                query.as_deref(),
+                if standalone {
+                    window.viewport_size().height.as_f32()
+                } else {
+                    height
+                },
+                cx,
+            ),
         };
         let (backing, handle) = self.graph_resize(ceiling, cx);
 
         Some(
             v_flex()
                 .relative()
-                .flex_none()
-                .h(px(height))
+                .when(standalone, |s| s.flex_1().min_h_0())
+                .when(!standalone, |s| s.flex_none().h(px(height)))
                 .pt(px(GRAPH_PAD_TOP))
                 .pb(px(GRAPH_PAD_BOTTOM))
-                .border_t_1()
+                .when(!standalone, |s| s.border_t_1())
                 .border_color(cx.theme().border)
-                .child(backing)
+                .children((!standalone).then_some(backing))
                 .child(header)
                 .children(search)
                 .children(naming)
                 .child(body)
-                .child(handle)
+                .children((!standalone).then_some(handle))
                 .into_any_element(),
         )
     }
@@ -1303,7 +1314,8 @@ impl Tty7App {
         height: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let expanded = self.scm.graph.expanded;
+        let standalone = self.right_panel_tab == crate::core::config::RightPanelTab::GitGraph;
+        let expanded = standalone || self.scm.graph.expanded;
         let muted = cx.theme().muted_foreground;
         let filtering = self.scm.graph.search.is_some();
         let count = page.map(|p| match p.complete {
@@ -1325,7 +1337,7 @@ impl Tty7App {
                     .gap(px(GRAPH_HEADER_GAP))
                     .flex_1()
                     .min_w(px(0.))
-                    .cursor_pointer()
+                    .when(!standalone, |row| row.cursor_pointer())
                     .child(
                         // The change groups' own chevron, in their own box: the
                         // same mark on the same text column, so "History" starts
@@ -1336,13 +1348,13 @@ impl Tty7App {
                             .flex()
                             .justify_center()
                             .text_color(muted)
-                            .child(
+                            .children((!standalone).then(|| {
                                 Icon::new(match expanded {
                                     true => IconName::ChevronDown,
                                     false => IconName::ChevronRight,
                                 })
-                                .size(px(GROUP_CHEVRON)),
-                            ),
+                                .size(px(GROUP_CHEVRON))
+                            })),
                     )
                     .child(
                         div()
@@ -1361,7 +1373,9 @@ impl Tty7App {
                             .text_color(muted)
                             .child(SharedString::from(c))
                     }))
-                    .on_click(cx.listener(|this, _, _, cx| this.scm_toggle_graph(cx))),
+                    .when(!standalone, |row| {
+                        row.on_click(cx.listener(|this, _, _, cx| this.scm_toggle_graph(cx)))
+                    }),
             )
             .when(expanded, |row| {
                 row.child(
@@ -2043,6 +2057,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn standalone_graph_returns_from_detail_without_changing_embedded_state(
+        cx: &mut TestAppContext,
+    ) {
+        crate::core::config::pin_test_config_dir();
+        let (app, mut vcx) = harness(cx);
+        app.update(&mut vcx, |app, cx| {
+            app.set_right_panel_tab(crate::core::config::RightPanelTab::GitGraph, cx);
+            app.graph_open_commit(repo(), "deadbeef".into(), None, cx);
+            assert!(app.scm.detail.is_some());
+            app.close_commit_detail(cx);
+            assert!(app.scm.detail.is_none());
+            assert_eq!(
+                app.right_panel_tab,
+                crate::core::config::RightPanelTab::GitGraph
+            );
+            assert!(!app.scm.graph.expanded);
+        });
+    }
+
+    #[gpui::test]
     fn folding_the_history_section_survives_a_restart(cx: &mut TestAppContext) {
         crate::core::config::pin_test_config_dir();
         let (app, mut vcx) = harness(cx);
@@ -2424,6 +2458,15 @@ mod render_idle_gpui_tests {
 
     #[gpui::test]
     fn an_expanded_graph_with_history_reaches_render_idle(cx: &mut TestAppContext) {
+        graph_with_history_reaches_render_idle(cx, false);
+    }
+
+    #[gpui::test]
+    fn standalone_graph_loads_while_embedded_history_is_folded(cx: &mut TestAppContext) {
+        graph_with_history_reaches_render_idle(cx, true);
+    }
+
+    fn graph_with_history_reaches_render_idle(cx: &mut TestAppContext, standalone: bool) {
         let _serial = serial();
         crate::core::config::pin_test_config_dir();
         let root = scratch("idle");
@@ -2452,12 +2495,17 @@ mod render_idle_gpui_tests {
             .expect("the pane's socket takes the cwd");
         app.update_in(&mut vcx, |app, _, cx| {
             app.right_panel_visible = true;
-            app.right_panel_tab = RightPanelTab::Scm;
-            app.scm.graph.expanded = true;
+            app.right_panel_tab = if standalone {
+                RightPanelTab::GitGraph
+            } else {
+                RightPanelTab::Scm
+            };
+            app.scm.graph.expanded = !standalone;
             cx.notify();
         });
 
         let Some(page) = settle_graph(&app, &mut vcx) else {
+            assert!(!standalone, "the standalone graph did not load history");
             // A machine where the pane never reported its cwd has nothing to
             // say about idling; failing here would only be flaky.
             let _ = std::fs::remove_dir_all(&root);
@@ -2470,7 +2518,7 @@ mod render_idle_gpui_tests {
         // And it is still expanded and still holding the same page, i.e. the
         // zero above is idleness and not the section having quietly vanished.
         app.update_in(&mut vcx, |app, _, _| {
-            assert!(app.scm.graph.expanded);
+            assert_eq!(app.scm.graph.expanded, !standalone);
             assert!(app.scm.graph.page.is_some());
             assert!(!app.scm.graph.loading);
         });

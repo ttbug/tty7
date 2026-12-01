@@ -627,6 +627,7 @@ impl Tty7App {
         let body = match tab {
             RightPanelTab::Info => self.render_panel_info(window, cx),
             RightPanelTab::Scm => self.render_panel_scm(window, cx),
+            RightPanelTab::GitGraph => self.render_panel_scm(window, cx),
             RightPanelTab::Files | RightPanelTab::Search => self.render_panel_files(window, cx),
             RightPanelTab::GitHub => self.render_panel_github(window, cx),
         };

@@ -6,6 +6,10 @@
 
 ## 已完成
 
+- 2026-12-01 21:04 Apple Silicon DMG 交付（HEAD `fd6d3746`，含未提交的 Git Graph 页签、SCM 与 i18n 改动，共 16 个源文件在上次构建后有更新）：`cargo build --release --locked --target aarch64-apple-darwin`（5m32s）与 updater 构建通过；`bash .github/scripts/bundle-macos.sh aarch64-apple-darwin arm64` 生成 `dist/tty7-26.10.0-macos-arm64.dmg`（38576652 bytes，SHA-256 `4b94aa137eecbd05e1340ec2ea4f2334550e64f9a18447b4033f75596cc287cc`）与 `dist/tty7-26.10.0-macos-arm64.zip`（33708335 bytes，SHA-256 `daacbf2d9cebc12b70ef89f07ee5eff863658d3d0c8cd9688c461c384f40dc8a`）。DMG CRC VALID，只读挂载含 `tty7.app` 与 `Applications` 入口，`CFBundleShortVersionString=26.10.0`，包内三个可执行文件均为 thin arm64 且 UUID 与 release 产物逐一一致（`175EC06A-1F2B-3DA2-8CC2-A97A01936F91`、`6C565000-9B00-3DC3-B532-046933D0DB82`、`1124717A-276D-38D8-A96A-DAC15518B70D`），ad-hoc `codesign --verify --deep --strict` 通过。打包前 `dist/local-*` 归档移至 `/private/tmp/tty7-dist-preserve-20261201-205521` 并已全部还原；真实桌面视觉及窄窗口布局待验收。
+- 右侧栏新增独立「Git Graph」页签，位于「更改」之后并持久化选中状态；复用现有仓库关联、图谱、分支筛选、搜索、分页与提交详情，全高展示且支持在页签内返回图谱。保留「更改」底部提交历史的折叠和高度调整，Git 状态监听覆盖两个入口；补齐命令面板入口、可绑定操作及中／英／日／俄文案。259 项相关测试、编译、格式与差异检查通过；真实桌面视觉及窄窗口布局待验收，未重新打包或替换已安装应用。
+- 2026-12-01 20:33 Apple Silicon DMG 交付（HEAD `fd6d3746`，含未提交的 Codex 状态观察改动）：`cargo build --release --locked --target aarch64-apple-darwin`（5m30s）与 updater 构建通过；`bash .github/scripts/bundle-macos.sh aarch64-apple-darwin arm64` 生成 `dist/tty7-26.10.0-macos-arm64.dmg`（38656945 bytes，SHA-256 `056b2767bb594775b410c954ce4534b0f2a3e35cc88876a6f11a21423920d6b3`）与 `dist/tty7-26.10.0-macos-arm64.zip`（33709416 bytes，SHA-256 `eb90cbd2c5aac0cb4bbe4bcc67e4b2397ff64ee76d0a6104a0376d054f1c31e1`）。DMG CRC VALID，只读挂载含 `tty7.app` 与 `Applications` 入口，`CFBundleShortVersionString=26.10.0`，包内三个可执行文件均为 thin arm64 且 UUID 与 release 产物逐一一致（`9EEC3A6C-ADA9-3618-B964-8BC75DC1C808`、`62C40180-33D4-3C40-A6EA-C864AA1B8E24`、`E5C1C549-B3DA-330A-87FA-F2EFE85EC727`），ad-hoc `codesign --verify --deep --strict` 通过。打包前 `dist/local-*` 归档移至 `/private/tmp/tty7-dist-preserve-20261201-202314` 并已全部还原。
+- 已为 Codex 审批／提问接入短期只读状态观察：通过现有 `app-server proxy` 的 WebSocket 连接读取同一会话运行状态，观察到等待标记全部清空后立即广播「运行中」，不再依赖工具完成；校验会话 ID 与本次等待 ID，拒绝迟到事件，不发送审批决定、不增加工具／轮次计数。Claude 已补齐 `PostToolUseFailure`，失败工具也会清除等待。相关测试、桌面端／server 编译及真实 Codex 本地只读连接验证通过，完整桌面审批联调待确认。
 - 已构建包含当前合并结果的 Apple Silicon DMG／updater ZIP，输出至 `dist/local-20261201-merged/`，保留旧产物及本次 staging。镜像 CRC、只读挂载安装入口、版本、ad-hoc 签名、三个 arm64 二进制与 release UUID 比对及 ZIP 完整性通过；真实桌面联调待确认。
 - 已解决当前分支合并 `6ffcabb2` 时的 `ROADMAP.md` 冲突，保留双方的进度与验证记录；自动合并后的核心、侧边栏和顶栏相关测试及桌面端／server 编译通过，真实桌面联调仍待确认。
 - 已构建包含新品牌标识和增强彗星拖尾的 Apple Silicon DMG／updater ZIP，输出至 `dist/local-20261130-xview-logo/`，旧产物及 staging 保留。镜像 CRC、只读挂载入口、版本、ad-hoc 签名、三个 arm64 二进制与 release UUID 比对、ZIP 完整性通过；桌面视觉效果待确认。
@@ -79,6 +83,7 @@
 
 ## 进行中
 
+- 审批状态恢复的真实桌面与 SSH 联调待确认，未重新打包或替换已安装应用。Codex 观察器需要可连接的本地 App Server 与 `app-server proxy`；旧版本、不兼容连接、超过观察时限或过快审批导致未捕获等待时，保留原 Hook 更新路径。Claude 尚无通用审批完成 Hook，本轮仅补齐失败路径，成功工具执行期间仍可能显示等待。
 - Agent 当前会话标题的真实桌面与 SSH 联调待确认；本轮未重新打包 DMG／ZIP。远程定向读取通过兼容的可选请求字段接入；旧 server 忽略该字段时仍按完整 ID 过滤结果，但受其历史列表数量限制。普通 SSH／WSL Shell 内的嵌套远程会话不借用宿主机标题，暂回退工作目录。
 - 认证弹窗回归：旧交付包曾因构建与打包并行而包含旧版主程序；现已重新构建并确认 `authfix` 包内主程序 UUID 为 `A20FA225-3EBA-3491-B266-63EDD990355C`，与最新 release 产物一致。真实密码／短信验证码服务器端到端显示仍待确认。
 - MiniMax Hook 三项补充修复已通过代码级验证：识别 `tty7-server-c{control}p{protocol}` 远程宿主；祖先进程解析保留带空格的路径；首次临时写入为空或标记未完整时按预期内容的字节前缀恢复，且不据此认领其他文件。真实 `mcode` 运行时端到端验证仍待完成。
@@ -97,6 +102,9 @@
 
 ## 最近验证
 
+- 2026-12-01 提交前复验：核心 Agent Hook、会话状态、Codex 观察器与 daemon 即时广播相关测试 148 passed／1 ignored（真实本地连接测试）；Git Graph、SCM、右侧栏、顶栏、键位、命令面板、国际化与 Git 数据相关测试 259 passed。`cargo fmt --check`、`cargo check -p tty7 -p tty7-server --offline --locked` 与 `git diff --check` 通过；保留既有未使用函数、链接器 unwind 与依赖未来兼容性警告，真实桌面和 SSH 联调待确认。
+- 2026-12-01 独立 Git Graph 页签：`cargo test -p tty7 --bin tty7-app --offline -- ui::scm:: ui::right_panel:: ui::tab_strip:: ui::keymap:: ui::search::command:: ui::i18n:: terminal::git_data::`（259 passed）、`cargo check -p tty7 --offline`、`cargo fmt --check` 与 `git diff --check` 通过。覆盖页签配置恢复、原历史区折叠时独立图谱真实加载与渲染空闲、提交详情返回及既有仓库切换回归；仅有既有未使用函数和依赖未来兼容性警告。真实桌面交互及 SSH 联调待验收。
+- 2026-12-01 审批状态恢复：197 项 Agent 相关回归、6 项 Codex 观察器回归、1 项 daemon 即时广播回归通过；`codex` 过滤回归 36 passed／1 ignored（含上述测试的交叉覆盖）。显式运行被忽略的真实本地连接测试，使用 Codex CLI 0.172.0 完成 WebSocket 初始化与指定会话 `thread/read`，读取到 `active`／空等待标记；只读查询，不修改会话、不回答审批。`cargo check -p tty7 -p tty7-server --offline --locked`、`cargo fmt --check`、`git diff --check` 通过。Agent 回归中的三项本地 socket 测试在沙箱外重跑通过；保留既有未使用函数与依赖未来兼容性警告。未做真实桌面审批联调或重新打包。
 - 2026-12-01 合并结果本地打包：主程序与 updater 的 locked 离线 release 构建通过；DMG 为 38610556 bytes，SHA-256 `e9ed0e6edd4eb912a0d783d318ee0ee6b17ccfab2f431db77006fa94dc369519`；ZIP 为 33673781 bytes，SHA-256 `f62abdee73230bfb1b98272e5adea8a7e4e2d3ac1c3fde78c26bab7d397bc935`。DMG CRC、只读挂载入口、版本 26.10.0、严格签名、三个 thin arm64 可执行文件与 release UUID 比对及 ZIP 完整性通过，挂载已卸载。镜像创建和挂载因沙箱设备不可用在沙箱外执行；ad-hoc 签名、未公证，仅供本机测试。
 - 2026-12-01 合并冲突验证：`cargo fmt --all --check`、`cargo check -p tty7 -p tty7-server --offline`、核心相关测试（368 passed）、侧边栏／顶栏／国际化／Agent 标题测试（142 passed）及 `git diff --check` 通过；存在既有未使用函数、链接器 unwind 和依赖未来兼容性警告，未进行真实桌面联调。
 - 2026-11-30 新品牌标识本地打包：release 主程序与 updater 离线构建通过；DMG 为 38590622 bytes，SHA-256 `2d65c94bc0bcf69408ada494c5f49ba41e0a41e4b9ebcf2847479da5090217bc`；ZIP 为 33636091 bytes，SHA-256 `b3e0f9ec00ee3aa8c1a580aa542486a7e6201700b0b578debec46227585d7262`。DMG CRC VALID、只读挂载入口、版本 26.10.0、严格签名和三个 thin arm64 可执行文件与 release UUID 比对通过，ZIP 完整性通过；挂载已卸载。镜像创建和挂载因沙箱设备不可用在沙箱外执行；采用 ad-hoc 签名、未公证，仅供本机测试。

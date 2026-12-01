@@ -29,11 +29,18 @@ pub fn run_agent_hook(agent: &str, event: &str) {
         let _ = std::io::stdin().take(MAX_STDIN).read_to_string(&mut input);
     }
     let input = hook_payload(agent, input, |k| std::env::var(k).ok());
+    if agent == "codex" && event == "watch-status" {
+        super::codex_status::watch(&input);
+        return;
+    }
     let Some(event) = effective_event(agent, event, &input) else {
         return;
     };
     let body = build_hook_body(agent, event, &input);
     if report_to_daemon(agent, &body) {
+        if agent == "codex" && matches!(event, "permission-request" | "question-asked") {
+            super::codex_status::spawn(&body);
+        }
         return;
     }
     // A shared Codex app-server can belong to another terminal. Its tty is
@@ -1743,6 +1750,7 @@ const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
     ("PreToolUse", "tool-start"),
     ("Notification", "notification"),
     ("PostToolUse", "tool-complete"),
+    ("PostToolUseFailure", "tool-complete"),
     ("Stop", "stop"),
     ("SessionEnd", "session-end"),
 ];
@@ -4228,6 +4236,26 @@ model_reasoning_effort = "low"
                 assert!(events.contains(&(hook, sentinel)), "{hook}");
             }
         }
+    }
+
+    #[test]
+    fn claude_failed_tool_releases_the_wait() {
+        use crate::core::cli_agent::{AgentSessionState, AgentStatus};
+
+        let event = CLAUDE_HOOK_EVENTS
+            .iter()
+            .find(|(name, _)| *name == "PostToolUseFailure")
+            .expect("failed approved tools must report their result")
+            .1;
+        let payload = r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"false"}}"#;
+        let mut state = AgentSessionState::default();
+        state.apply_event(&round_trip("claude", "permission-request", payload));
+        assert_eq!(state.status, AgentStatus::Waiting);
+        assert!(state.prompt.is_some());
+        state.apply_event(&round_trip("claude", event, payload));
+        assert_eq!(state.status, AgentStatus::Working);
+        assert!(state.prompt.is_none());
+        assert_eq!(state.activity, 1);
     }
 
     #[test]

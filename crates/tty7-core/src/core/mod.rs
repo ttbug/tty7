@@ -3,6 +3,7 @@ pub mod agent_hooks;
 pub mod cli_agent;
 pub mod clipboard;
 pub mod codename;
+mod codex_status;
 pub mod config;
 pub mod crash;
 pub mod git;

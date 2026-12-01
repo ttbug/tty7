@@ -1093,6 +1093,8 @@ l10n_keys! {
     PanelInfoTitle,
     PanelChangesTitle,
     PanelScmTitle,
+    PanelGitGraphTitle,
+    ScmBackToGraph,
     PanelFilesTitle,
     PanelSearchTitle,
     PanelGitHubTitle,
@@ -1596,6 +1598,7 @@ l10n_keys! {
     CmdRightPanelFiles,
     CmdRightPanelSearch,
     CmdRightPanelGitHub,
+    CmdRightPanelGitGraph,
     CmdChangeTheme,
     CmdResetFontSize,
     CmdEnterFullScreen,
@@ -2144,6 +2147,8 @@ mod tests {
             L10nKey::AppCmdAgentLaunchTitle,
             // A product name, spelled the same in every language.
             L10nKey::PanelGitHubTitle,
+            // The requested tab name is "Git Graph" in every locale.
+            L10nKey::PanelGitGraphTitle,
             // Russian keeps this punctuation separator and product-name template.
             L10nKey::TrayAgentSep,
             L10nKey::TrayTooltipAgents,

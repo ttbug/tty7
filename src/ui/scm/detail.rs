@@ -329,12 +329,13 @@ impl Tty7App {
                     // to read as the same size, and it is the width of
                     // `git_badge`'s cell as well.
                     .child(Icon::new(IconName::ChevronLeft).small().text_color(muted))
-                    .child(
-                        div()
-                            .text_size(rems(TEXT))
-                            .text_color(muted)
-                            .child(t(L10nKey::ScmBackToChanges)),
-                    ),
+                    .child(div().text_size(rems(TEXT)).text_color(muted).child(t(
+                        if self.right_panel_tab == crate::core::config::RightPanelTab::GitGraph {
+                            L10nKey::ScmBackToGraph
+                        } else {
+                            L10nKey::ScmBackToChanges
+                        },
+                    ))),
             )
             .child(div().flex_1().min_w_0())
             .child(

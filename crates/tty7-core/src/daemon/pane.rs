@@ -7109,6 +7109,50 @@ mod tests {
     }
 
     #[test]
+    fn codex_resolution_broadcasts_working_without_terminal_output() {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent, parse_agent_event_body};
+        let mut st = test_state(true);
+        st.agent = Some(CLIAgent::Codex);
+        let (tx, rx) = mpsc::channel();
+        st.subscriber = Some(tx);
+        let mut body = serde_json::json!({
+            "agent": "codex", "event": "permission-request", "session_id": "s",
+            "prompt": {"id": "approval-1", "kind": "permission", "tool": "Bash", "summary": "cargo test"}
+        });
+        let apply = |st: &mut PaneState, body: &serde_json::Value| {
+            apply_agent_signals(
+                st,
+                vec![parse_agent_event_body(body.to_string().as_bytes()).unwrap()],
+                None,
+            );
+        };
+        apply(&mut st, &body);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonMsg::AgentStatus(Some(s))) if s.status == AgentStatus::Waiting)
+        );
+        body["event"] = "waiting-resolved".into();
+        apply(&mut st, &body);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonMsg::AgentStatus(Some(s))) if s.status == AgentStatus::Working && s.prompt.is_none() && s.activity == 0)
+        );
+        // The same observer cannot clear a subsequent approval in this session.
+        body["event"] = "permission-request".into();
+        body["prompt"]["id"] = "approval-2".into();
+        apply(&mut st, &body);
+        assert!(
+            matches!(rx.try_recv(), Ok(DaemonMsg::AgentStatus(Some(s))) if s.status == AgentStatus::Waiting)
+        );
+        body["event"] = "waiting-resolved".into();
+        body["prompt"]["id"] = "approval-1".into();
+        apply(&mut st, &body);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Waiting
+        );
+    }
+
+    #[test]
     fn a_foreign_agent_hook_does_not_replace_the_foreground_session() {
         use crate::core::cli_agent::CLIAgent;
 

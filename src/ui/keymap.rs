@@ -707,6 +707,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
         ("ShowRightPanelSearch", ""),
         ("ShowRightPanelChanges", ""),
         ("ShowRightPanelGitHub", ""),
+        ("ShowRightPanelGitGraph", ""),
         ("EditorSave", "secondary-s"),
         ("EditorSaveAs", "secondary-shift-s"),
         ("EditorGoToLine", "ctrl-g"),
@@ -1021,6 +1022,10 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         "ShowRightPanelGitHub" => (
             CommandGroup::View,
             t(L10nKey::CmdRightPanelGitHub).to_string(),
+        ),
+        "ShowRightPanelGitGraph" => (
+            CommandGroup::View,
+            t(L10nKey::CmdRightPanelGitGraph).to_string(),
         ),
         "FindInTerminal" => (
             CommandGroup::Terminal,
@@ -1838,6 +1843,7 @@ fn make_binding(action: &str, keystroke: &str) -> Option<KeyBinding> {
         "ShowRightPanelFiles" => KeyBinding::new(keystroke, ShowRightPanelFiles, None),
         "ShowRightPanelSearch" => KeyBinding::new(keystroke, ShowRightPanelSearch, None),
         "ShowRightPanelGitHub" => KeyBinding::new(keystroke, ShowRightPanelGitHub, None),
+        "ShowRightPanelGitGraph" => KeyBinding::new(keystroke, ShowRightPanelGitGraph, None),
         "ScmCommit" => KeyBinding::new(keystroke, ScmCommit, action_context(action)),
         "ScmCommitAmend" => KeyBinding::new(keystroke, ScmCommitAmend, action_context(action)),
         "ScmStageAll" => KeyBinding::new(keystroke, ScmStageAll, None),
@@ -2016,6 +2022,7 @@ mod tests {
             "ShowRightPanelFiles",
             "ShowRightPanelSearch",
             "ShowRightPanelGitHub",
+            "ShowRightPanelGitGraph",
         ] {
             assert!(bindable.contains(action), "{action} has nowhere to bind to");
             assert!(

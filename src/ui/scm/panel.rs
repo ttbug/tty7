@@ -190,6 +190,12 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.scm_watch_status(cx);
+        let graph_tab = self.right_panel_tab == crate::core::config::RightPanelTab::GitGraph;
+        let title_key = if graph_tab {
+            L10nKey::PanelGitGraphTitle
+        } else {
+            L10nKey::PanelScmTitle
+        };
         // An explicit repository pick should outlive a pane switch inside the
         // tab it was made on, and not a jump to a different tab.
         if self.scm.override_tab != Some(self.active) {
@@ -198,7 +204,7 @@ impl Tty7App {
         }
 
         let Some((host, cwd)) = self.scm_pane_target(window, cx) else {
-            let title = self.panel_title(t(L10nKey::PanelScmTitle), None, None, window, cx);
+            let title = self.panel_title(t(title_key), None, None, window, cx);
             let body = self.panel_empty(
                 t(L10nKey::PanelNoWorkingDirectory),
                 Some(t(L10nKey::PanelNoWorkingDirectoryHint)),
@@ -209,12 +215,12 @@ impl Tty7App {
 
         let root = match self.scm_repo_root(&host, &cwd, cx) {
             RepoLookup::Pending => {
-                let title = self.panel_title(t(L10nKey::PanelScmTitle), None, None, window, cx);
+                let title = self.panel_title(t(title_key), None, None, window, cx);
                 let body = self.panel_empty(t(L10nKey::PanelLoading), None, cx);
                 return self.scm_shell(title, body);
             }
             RepoLookup::NotARepo => {
-                let title = self.panel_title(t(L10nKey::PanelScmTitle), None, None, window, cx);
+                let title = self.panel_title(t(title_key), None, None, window, cx);
                 // Secondary: `cd` into an existing repository is as likely
                 // an answer as making a new one here.
                 let init = PanelAction::secondary(
@@ -267,20 +273,38 @@ impl Tty7App {
         let status = match self.scm_seen_status(repo.host, &repo.root, cx) {
             StatusRead::Ready(status) => status,
             StatusRead::Loading => {
-                let title = self.panel_title(t(L10nKey::PanelScmTitle), None, None, window, cx);
+                let title = self.panel_title(t(title_key), None, None, window, cx);
                 let body = self.panel_empty(t(L10nKey::PanelLoading), None, cx);
                 return self.scm_shell(title, body);
             }
             StatusRead::Failed(reason) => {
-                let title = self.panel_title(t(L10nKey::PanelScmTitle), None, None, window, cx);
+                let title = self.panel_title(t(title_key), None, None, window, cx);
                 let body = self.scm_status_failed(host, repo.root.clone(), reason, cx);
                 return self.scm_shell(title, body);
             }
         };
 
-        let count = (status.total_entries > 0).then(|| status.total_entries.to_string());
-        let title = self.panel_title(t(L10nKey::PanelScmTitle), count, None, window, cx);
+        if graph_tab {
+            self.scm_load_branches(&repo, cx);
+            let title = self.panel_title(t(title_key), None, None, window, cx);
+            let detail = self.scm.detail.clone();
+            if let Some(body) = detail
+                .as_ref()
+                .and_then(|d| self.render_commit_detail(d, window, cx))
+            {
+                return self.scm_shell(title, body);
+            }
+            let graph = self.render_graph_section(&repo, window, cx);
+            return v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(title)
+                .children(graph)
+                .into_any_element();
+        }
 
+        let count = (status.total_entries > 0).then(|| status.total_entries.to_string());
+        let title = self.panel_title(t(title_key), count, None, window, cx);
         let branch = self.scm_branch_row(&repo, &status, cx);
         let naming = self.scm_new_branch_row(&repo, cx);
         let switching = self.scm_checkout_branch_row(&repo, cx);
@@ -3259,6 +3283,24 @@ mod tests {
         serde_json::from_str::<CoreConfig>(json)
             .expect("config deserializes")
             .right_panel_tab
+    }
+
+    #[gpui::test]
+    fn graph_tab_opens_and_config_round_trips(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (app, mut vcx) = harness(cx);
+        app.update(&mut vcx, |app, cx| {
+            app.set_right_panel_tab(RightPanelTab::GitGraph, cx);
+        });
+        assert!(app.read_with(&vcx, |app, _| app.right_panel_visible));
+        assert_eq!(
+            app.read_with(&vcx, |app, _| app.right_panel_tab),
+            RightPanelTab::GitGraph
+        );
+        let cfg = vcx.update(|_, cx| cx.global::<crate::core::config::Config>().0.clone());
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(tab_from(&json), RightPanelTab::GitGraph);
+        assert!(!app.read_with(&vcx, |app, _| app.scm.graph.expanded));
     }
 
     #[gpui::test]

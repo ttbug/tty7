@@ -1312,6 +1312,24 @@ impl AgentSessionState {
     }
 
     pub fn apply_event(&mut self, ev: &AgentEvent) {
+        // An observer belongs to one wait, not to a later prompt or session.
+        // Check before merging identity/readout or clearing inferred state.
+        if ev.kind == AgentEventKind::WaitingResolved {
+            if ev.agent == Some(CLIAgent::Codex)
+                && self.status == AgentStatus::Waiting
+                && self.session_id.is_some()
+                && self.session_id == ev.session_id
+                && self
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|held| ev.prompt.as_ref().is_some_and(|p| p.id == held.id))
+            {
+                self.status = AgentStatus::Working;
+                self.message = None;
+                self.prompt = None;
+            }
+            return;
+        }
         // A status set before the first hook came from a desktop notification
         // — Crush's "turn completed", say — which says the pane wants a look,
         // not that a question is open. Taken for one, the first tool report
@@ -1334,6 +1352,7 @@ impl AgentSessionState {
         }
         self.readout.merge(&ev.readout);
         match ev.kind {
+            AgentEventKind::WaitingResolved => unreachable!("handled before merging state"),
             AgentEventKind::SessionStart => {
                 self.status = AgentStatus::Idle;
                 self.message = None;
@@ -1417,6 +1436,7 @@ pub enum AgentEventKind {
     PromptSubmit,
     PermissionRequest,
     QuestionAsked,
+    WaitingResolved,
     ToolComplete,
     Notification,
     Stop,
@@ -2404,6 +2424,52 @@ mod tests {
             Some(prompt("q", "which?")),
         ));
         assert_eq!(s.prompt.map(|p| p.id).as_deref(), Some("q"));
+    }
+
+    #[test]
+    fn codex_observer_only_resolves_its_own_current_wait() {
+        let mut state = asking(prompt("approval-1", "cargo test"));
+        state.session_id = Some("codex-1".into());
+        let mut resolved = prompt_event(
+            AgentEventKind::WaitingResolved,
+            Some(prompt("approval-1", "cargo test")),
+        );
+        resolved.agent = Some(CLIAgent::Codex);
+        resolved.session_id = Some("codex-1".into());
+
+        let mut valid = state.clone();
+        valid.apply_event(&resolved);
+        assert_eq!(valid.status, AgentStatus::Working);
+        assert!(valid.prompt.is_none());
+        assert_eq!(valid.activity, state.activity, "no tool has finished yet");
+        assert_eq!(valid.turns, state.turns);
+
+        let mut invalid = Vec::new();
+        let mut other = resolved.clone();
+        other.session_id = Some("old-session".into());
+        invalid.push(other);
+        let mut other = resolved.clone();
+        other.prompt.as_mut().unwrap().id = "old-approval".into();
+        invalid.push(other);
+        let mut other = resolved.clone();
+        other.agent = Some(CLIAgent::Claude);
+        invalid.push(other);
+        let mut other = resolved.clone();
+        other.prompt = None;
+        invalid.push(other);
+        for event in invalid {
+            let mut copy = state.clone();
+            copy.apply_event(&event);
+            assert_eq!(copy, state);
+        }
+
+        for status in [AgentStatus::Done, AgentStatus::Idle, AgentStatus::Working] {
+            let mut copy = state.clone();
+            copy.status = status;
+            let before = copy.clone();
+            copy.apply_event(&resolved);
+            assert_eq!(copy, before, "late resolution must not revive {status:?}");
+        }
     }
 
     /// Every way off waiting takes the prompt with it: the tool ran, a new

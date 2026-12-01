@@ -247,6 +247,7 @@ impl CommandKind {
             ShowRightPanel(RightPanelTab::Files) => "right-panel-files",
             ShowRightPanel(RightPanelTab::Search) => "right-panel-search",
             ShowRightPanel(RightPanelTab::GitHub) => "right-panel-github",
+            ShowRightPanel(RightPanelTab::GitGraph) => "right-panel-git-graph",
             ClearTerminal => "clear-scrollback",
             FindInTerminal => "find",
             ToggleComposer => "composer",
@@ -398,6 +399,7 @@ impl CommandKind {
                 RightPanelTab::Files => "ShowRightPanelFiles",
                 RightPanelTab::Search => "ShowRightPanelSearch",
                 RightPanelTab::GitHub => "ShowRightPanelGitHub",
+                RightPanelTab::GitGraph => "ShowRightPanelGitGraph",
             },
             ClearTerminal => "ClearScrollback",
             FindInTerminal => "FindInTerminal",
@@ -746,6 +748,10 @@ impl Item {
                 L10nKey::CmdRightPanelGitHub,
                 ShowRightPanel(RightPanelTab::GitHub),
             ),
+            Item::localized(
+                L10nKey::CmdRightPanelGitGraph,
+                ShowRightPanel(RightPanelTab::GitGraph),
+            ),
             Item::localized(L10nKey::CmdChangeTheme, OpenThemePicker),
             Item::localized(L10nKey::CmdResetFontSize, ResetFontSize),
             Item::localized(L10nKey::CmdEnterFullScreen, ToggleFullscreen),
@@ -961,6 +967,7 @@ mod tests {
             CommandKind::ShowRightPanel(RightPanelTab::Files),
             CommandKind::ShowRightPanel(RightPanelTab::Search),
             CommandKind::ShowRightPanel(RightPanelTab::GitHub),
+            CommandKind::ShowRightPanel(RightPanelTab::GitGraph),
         ] {
             let id = kind.id().expect("static command has an id");
             assert!(seen.insert(id), "duplicate command id {id:?}");

@@ -107,9 +107,9 @@ ureq = { version = "3", default-features = false, features = [
 russh = "0.62"
 russh-sftp = "2"
 
-# tokio powers only the russh session engine — a single runtime `daemon::ssh`
-# owns. The daemon's PTY/reader/writer threads remain std threads and never
-# touch it; they cross into async through bounded/unbounded channels.
+# tokio powers the russh session engine and short-lived Codex status observers.
+# The daemon's PTY/reader/writer threads remain std threads and never touch it;
+# they cross into async through bounded/unbounded channels.
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "net",
@@ -120,6 +120,12 @@ tokio = { version = "1", features = [
     "process",
     "fs",
 ] }
+
+# Codex's local app-server proxy carries WebSocket frames, not JSON lines.
+# Reuse the gateway dependency tree's client and futures utilities; no TLS is
+# needed for the existing local socket, and no new package versions are added.
+tokio-websockets = { version = "0.13.3", features = ["client", "sha1_smol", "getrandom"] }
+futures-util = { version = "0.3", features = ["sink"] }
 
 # Filesystem watching for `host::local` (`Host::watch`): one non-recursive
 # watcher per expanded directory, coalesced into 100ms batches. Same crate and
@@ -207,6 +213,7 @@ windows-sys = { version = "0.59", features = [
 winreg = { version = "0.52", optional = true }
 
 [dev-dependencies]
+tokio-websockets = { version = "0.13.3", features = ["server"] }
 # Sandboxes for the `host::conformance` suite: a fresh empty directory per case,
 # removed on drop.
 tempfile = "3"

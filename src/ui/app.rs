@@ -10274,6 +10274,11 @@ impl Render for Tty7App {
                     this.set_right_panel_tab(crate::core::config::RightPanelTab::GitHub, cx)
                 }))
                 .on_action(
+                    cx.listener(|this, _: &ShowRightPanelGitGraph, _window, cx| {
+                        this.set_right_panel_tab(crate::core::config::RightPanelTab::GitGraph, cx)
+                    }),
+                )
+                .on_action(
                     cx.listener(|this, _: &ScmToggleGraph, _window, cx| this.scm_toggle_graph(cx)),
                 )
                 .on_action(cx.listener(|this, _: &ToggleDiffViewMode, _window, cx| {

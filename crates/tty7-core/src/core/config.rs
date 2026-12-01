@@ -1581,6 +1581,7 @@ pub enum RightPanelTab {
     /// it back unchanged.
     #[serde(rename = "changes", alias = "scm", alias = "git")]
     Scm,
+    GitGraph,
     Files,
     /// Project-wide content search. Added as a tab of its own, which costs a
     /// rolled-back build one thing: it does not know `"search"`, falls through

@@ -90,6 +90,7 @@ actions!(
         ShowRightPanelFiles,
         ShowRightPanelSearch,
         ShowRightPanelGitHub,
+        ShowRightPanelGitGraph,
         ScmCommit,
         ScmCommitAmend,
         ScmStageAll,
