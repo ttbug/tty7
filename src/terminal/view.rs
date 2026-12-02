@@ -2558,6 +2558,51 @@ impl TerminalView {
             .write(crate::core::agent_prompt::submit_bytes(prompt));
     }
 
+    /// Capture the latest logical terminal lines (scrollback + visible screen),
+    /// unwrapping soft-wrapped rows.
+    pub fn snapshot_tail_lines(&self, max_logical_lines: usize) -> Vec<String> {
+        use alacritty_terminal::term::cell::Flags;
+        let term = self.terminal.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        if cols == 0 || max_logical_lines == 0 {
+            return Vec::new();
+        }
+        let top = -(grid.history_size() as i32);
+        let bottom = grid.screen_lines() as i32;
+        let start = (bottom - (max_logical_lines as i32) * 3).max(top);
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        for row_idx in start..bottom {
+            let row = &grid[Line(row_idx)];
+            for col_idx in 0..cols {
+                let cell = &row[Column(col_idx)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                current.push(cell.c);
+            }
+            let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if !wraps {
+                lines.push(current.trim_end().to_string());
+                current.clear();
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current.trim_end().to_string());
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        if lines.len() > max_logical_lines {
+            lines.drain(..lines.len() - max_logical_lines);
+        }
+        lines
+    }
+
     pub fn run_command_line(&self, cmd: &str) {
         self.terminal.write(format!("{cmd}\r").into_bytes());
     }

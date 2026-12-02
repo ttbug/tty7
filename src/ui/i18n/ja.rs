@@ -2488,6 +2488,57 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::TitlebarAttentionWaiting => "{n} 件待機中",
         L10nKey::TitlebarAttentionDone => "{n} 件完了",
         L10nKey::TitlebarAttentionTip => "確認が必要な次のエージェントに移動",
+        L10nKey::TabContextHandoff => "新しいセッションへ引き継ぐ…",
+        L10nKey::HandoffDialogTitle => "新しいセッションへ引き継ぐ",
+        L10nKey::HandoffDialogSource => "元セッション「{origin}」",
+        L10nKey::HandoffDialogInfo => {
+            "元のセッションに 3 部構成の引き継ぎ要約プロンプトを送信し、完了後に .tmp/handoffs/ へ Git 変更付きで保存して、新しいセッションへ 1 行の読み込み案内を送信します。"
+        }
+        L10nKey::HandoffDialogTargetAgent => "引き継ぎ先 Agent（既定は現在と同じ・変更可）",
+        L10nKey::HandoffDialogGoalLabel => "次の段階の目標（任意）",
+        L10nKey::HandoffDialogGoalPlaceholder => "例：実装フェーズに入る、または回帰テストを追加",
+        L10nKey::HandoffDialogConfirm => "新しいセッションへ引き継ぐ",
+        L10nKey::HandoffPendingNotice => "元のセッションで引き継ぎ要約を生成中…",
+        L10nKey::HandoffFinishNow => "今すぐ引き継ぐ",
+        L10nKey::HandoffBadgeReceived => "バトン #{n}",
+        L10nKey::HandoffBadgePassed => "引き継ぎ済",
+        L10nKey::HandoffBannerFrom => "元「{origin}」",
+        L10nKey::HandoffBannerDoc => "引き継ぎ文書",
+        L10nKey::HandoffBannerPrev => "前のバトン",
+        L10nKey::HandoffTimelineTitle => "リレータイムライン",
+        L10nKey::HandoffTimelineItem => "第 {n} 走 · {label}",
+        L10nKey::HandoffDocMissing => "引き継ぎ文書が見つかりません：{path}",
+        L10nKey::HandoffTabClosed => "前のバトンのセッションは閉じられています",
+        L10nKey::HandoffPrefixContinue => "引き継ぎ · {label}",
+        L10nKey::TabContextReview => "レビューを開始",
+        L10nKey::ReviewMenuHeader => "独立レビュー Agent を選択",
+        L10nKey::ReviewMenuPlanFirstBadge => "計画先行",
+        L10nKey::ReviewMenuSubtitle => "既定起動 · 先に修正案を出力し、確認後に編集",
+        L10nKey::ReviewMenuCustom => "範囲と重点をカスタマイズ…",
+        L10nKey::ReviewDialogTitle => "独立レビューを開始",
+        L10nKey::ReviewDialogSource => "元セッション「{origin}」",
+        L10nKey::ReviewDialogTargetAgent => "レビュー担当 Agent",
+        L10nKey::ReviewDialogScopeLabel => "コンテキスト範囲（長文による発散を防止）",
+        L10nKey::ReviewDialogScopeRecent => "直近の変更と指示（推奨）",
+        L10nKey::ReviewDialogScopeFull => "セッション全体",
+        L10nKey::ReviewDialogFocusLabel => "追加の重点項目（任意）",
+        L10nKey::ReviewDialogFocusPlaceholder => {
+            "任意：重点的に確認したい問題や制約を入力（Enter で即起動）"
+        }
+        L10nKey::ReviewDialogConfirm => "レビューサブセッションを作成",
+        L10nKey::ReviewBadgeChild => "レビュー",
+        L10nKey::ReviewBadgeParentCount => "{n} レビュー",
+        L10nKey::ReviewBannerBadge => "レビュー · 計画先行",
+        L10nKey::ReviewBannerFrom => "元 {origin} ({agent})",
+        L10nKey::ReviewBannerContextDoc => "コンテキスト",
+        L10nKey::ReviewBannerPlanDoc => "修正案",
+        L10nKey::ReviewBannerSendBack => "親セッションへ差し戻す",
+        L10nKey::ReviewDocMissing => "レビュー文書が見つかりません：{path}",
+        L10nKey::ReviewParentClosed => "親セッションが閉じられているため送信できません",
+        L10nKey::ReviewPlanEmpty => {
+            "レビュー案をまだ抽出できていません。完了後に再度お試しください"
+        }
+        L10nKey::ReviewSentBackNotice => "独立レビュー案を親セッションへ送信しました",
     })
 }
 

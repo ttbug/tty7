@@ -2508,6 +2508,59 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::TitlebarAttentionWaiting => "Ожидают: {n}",
         L10nKey::TitlebarAttentionDone => "Готово: {n}",
         L10nKey::TitlebarAttentionTip => "Перейти к следующему агенту, ждущему вас",
+        L10nKey::TabContextHandoff => "Передать в новую сессию…",
+        L10nKey::HandoffDialogTitle => "Передать в новую сессию",
+        L10nKey::HandoffDialogSource => "Из «{origin}»",
+        L10nKey::HandoffDialogInfo => {
+            "Отправит исходной сессии запрос на 3-частную сводку, сохранит её с изменениями Git в .tmp/handoffs/ и передаст новой сессии однострочную подсказку для чтения."
+        }
+        L10nKey::HandoffDialogTargetAgent => "Целевой агент (по умолчанию текущий)",
+        L10nKey::HandoffDialogGoalLabel => "Цель следующего этапа (необязательно)",
+        L10nKey::HandoffDialogGoalPlaceholder => {
+            "Например: перейти к разработке или добавить тесты"
+        }
+        L10nKey::HandoffDialogConfirm => "Передать в новую сессию",
+        L10nKey::HandoffPendingNotice => "Исходная сессия формирует сводку передачи…",
+        L10nKey::HandoffFinishNow => "Передать сейчас",
+        L10nKey::HandoffBadgeReceived => "Этап #{n}",
+        L10nKey::HandoffBadgePassed => "Передано",
+        L10nKey::HandoffBannerFrom => "Из «{origin}»",
+        L10nKey::HandoffBannerDoc => "Документ",
+        L10nKey::HandoffBannerPrev => "Предыдущий",
+        L10nKey::HandoffTimelineTitle => "Лента эстафеты",
+        L10nKey::HandoffTimelineItem => "Этап #{n} · {label}",
+        L10nKey::HandoffDocMissing => "Документ передачи не найден: {path}",
+        L10nKey::HandoffTabClosed => "Предыдущая сессия уже закрыта",
+        L10nKey::HandoffPrefixContinue => "Продолжение · {label}",
+        L10nKey::TabContextReview => "Начать ревью",
+        L10nKey::ReviewMenuHeader => "Выберите независимого агента ревью",
+        L10nKey::ReviewMenuPlanFirstBadge => "Сначала план",
+        L10nKey::ReviewMenuSubtitle => {
+            "Обычный запуск · Сначала план правок, изменения после подтверждения"
+        }
+        L10nKey::ReviewMenuCustom => "Настроить область и фокус…",
+        L10nKey::ReviewDialogTitle => "Запустить независимое ревью",
+        L10nKey::ReviewDialogSource => "На основе «{origin}»",
+        L10nKey::ReviewDialogTargetAgent => "Целевой агент ревью",
+        L10nKey::ReviewDialogScopeLabel => "Область контекста (защита от перегрузки)",
+        L10nKey::ReviewDialogScopeRecent => "Недавние изменения и запросы (рекомендуется)",
+        L10nKey::ReviewDialogScopeFull => "Вся сессия",
+        L10nKey::ReviewDialogFocusLabel => "Дополнительный фокус (необязательно)",
+        L10nKey::ReviewDialogFocusPlaceholder => {
+            "Необязательно: укажите ключевые риски или ограничения (Enter для запуска)"
+        }
+        L10nKey::ReviewDialogConfirm => "Создать подсессию ревью",
+        L10nKey::ReviewBadgeChild => "Ревью",
+        L10nKey::ReviewBadgeParentCount => "Ревью: {n}",
+        L10nKey::ReviewBannerBadge => "Ревью · Сначала план",
+        L10nKey::ReviewBannerFrom => "Из {origin} ({agent})",
+        L10nKey::ReviewBannerContextDoc => "Контекст",
+        L10nKey::ReviewBannerPlanDoc => "План ревью",
+        L10nKey::ReviewBannerSendBack => "Вернуть в родителя",
+        L10nKey::ReviewDocMissing => "Документ ревью не найден: {path}",
+        L10nKey::ReviewParentClosed => "Родительская сессия закрыта",
+        L10nKey::ReviewPlanEmpty => "План ревью ещё не извлечён; дождитесь завершения ответа",
+        L10nKey::ReviewSentBackNotice => "План ревью отправлен в родительскую сессию",
     })
 }
 

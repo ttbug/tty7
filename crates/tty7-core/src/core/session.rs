@@ -394,6 +394,12 @@ pub struct WindowView {
     /// this is what its quick-launch list is made of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen_agents: Vec<String>,
+    /// Session handoff relay chains belonging to this workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoff_chains: Vec<crate::core::handoff::HandoffChain>,
+    /// Independent code review links belonging to this workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_links: Vec<crate::core::review::ReviewLink>,
 }
 
 impl Default for WindowView {
@@ -408,6 +414,8 @@ impl Default for WindowView {
             subject: None,
             synced: false,
             seen_agents: Vec::new(),
+            handoff_chains: Vec::new(),
+            review_links: Vec::new(),
         }
     }
 }
@@ -1218,5 +1226,99 @@ mod tests {
         // A workspace that has seen nothing writes nothing for it.
         let text = std::fs::read_to_string(WindowViews::path().unwrap()).unwrap();
         assert_eq!(text.matches("seen_agents").count(), 1);
+    }
+
+    #[test]
+    fn handoff_chains_survive_a_restart() {
+        use crate::core::cli_agent::CLIAgent;
+        use crate::core::handoff::{HandoffChain, HandoffNode};
+        use crate::core::machine::TabId;
+
+        let _file = lock_session_file();
+        pin_config_dir();
+        let mut entry = view();
+        let a = TabId::new();
+        let b = TabId::new();
+        entry.handoff_chains.push(HandoffChain {
+            id: "chain-1".into(),
+            nodes: vec![
+                HandoffNode {
+                    tab_id: a,
+                    baton_index: 1,
+                    agent: Some(CLIAgent::Antigravity),
+                    label: "origin".into(),
+                    doc_path: Some(PathBuf::from(".tmp/handoffs/b2.md")),
+                    goal: None,
+                    handed_off: true,
+                },
+                HandoffNode {
+                    tab_id: b,
+                    baton_index: 2,
+                    agent: Some(CLIAgent::Claude),
+                    label: "续接 · origin".into(),
+                    doc_path: Some(PathBuf::from(".tmp/handoffs/b2.md")),
+                    goal: Some("编码".into()),
+                    handed_off: false,
+                },
+            ],
+        });
+        let id = entry.id;
+        WindowViews {
+            active: Some(id),
+            views: vec![entry, view()],
+        }
+        .save();
+        let loaded = WindowViews::load().expect("saved views should load back");
+        assert_eq!(loaded.get(id).unwrap().handoff_chains.len(), 1);
+        assert_eq!(
+            loaded.get(id).unwrap().handoff_chains[0].nodes[1].baton_index,
+            2
+        );
+        let text = std::fs::read_to_string(WindowViews::path().unwrap()).unwrap();
+        assert_eq!(text.matches("handoff_chains").count(), 1);
+    }
+
+    #[test]
+    fn review_links_survive_a_restart() {
+        use crate::core::cli_agent::CLIAgent;
+        use crate::core::machine::TabId;
+        use crate::core::review::{ReviewLink, ReviewScope};
+
+        let _file = lock_session_file();
+        pin_config_dir();
+        let mut entry = view();
+        let parent = TabId::new();
+        let child = TabId::new();
+        entry.review_links.push(ReviewLink {
+            id: "rev-1".into(),
+            source_tab_id: parent,
+            review_tab_id: child,
+            source_agent: Some(CLIAgent::Antigravity),
+            reviewer_agent: CLIAgent::Claude,
+            source_label: "交接文档".into(),
+            scope: ReviewScope::Recent,
+            focus: Some("检查竞态".into()),
+            context_path: PathBuf::from(".tmp/reviews/demo-context.md"),
+            plan_path: Some(PathBuf::from(".tmp/reviews/demo-plan.md")),
+            created_at: 1_764_640_000,
+        });
+        let id = entry.id;
+        WindowViews {
+            active: Some(id),
+            views: vec![entry, view()],
+        }
+        .save();
+        let loaded = WindowViews::load().expect("saved views should load back");
+        assert_eq!(loaded.get(id).unwrap().review_links.len(), 1);
+        assert_eq!(
+            loaded.get(id).unwrap().review_links[0].reviewer_agent,
+            CLIAgent::Claude
+        );
+        assert_eq!(
+            loaded.get(id).unwrap().review_links[0].plan_path.as_deref(),
+            Some(std::path::Path::new(".tmp/reviews/demo-plan.md"))
+        );
+        let text = std::fs::read_to_string(WindowViews::path().unwrap()).unwrap();
+        assert_eq!(text.matches("review_links").count(), 1);
     }
 }

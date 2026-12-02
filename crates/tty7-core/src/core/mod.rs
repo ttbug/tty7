@@ -10,6 +10,7 @@ pub mod git;
 pub mod github;
 pub mod gitignore;
 pub mod group_key;
+pub mod handoff;
 #[allow(dead_code)]
 pub mod keychain;
 pub mod kitty_graphics;
@@ -20,6 +21,7 @@ pub mod paste;
 pub mod path_spelling;
 pub mod pending_prompt;
 pub mod proc;
+pub mod review;
 pub mod session;
 pub mod shell_quote;
 pub mod shells;

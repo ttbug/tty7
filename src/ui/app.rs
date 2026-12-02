@@ -1109,6 +1109,17 @@ pub struct Tty7App {
     pub(crate) closed: Vec<SessionTab>,
     pub(crate) renaming: Option<Renaming>,
     pub(crate) worktree_prompt: Option<crate::ui::worktree_prompt::WorktreePrompt>,
+    pub(crate) handoff_prompt: Option<crate::ui::handoff_prompt::HandoffPrompt>,
+    pub(crate) pending_handoff: Option<crate::ui::handoff_prompt::PendingHandoff>,
+    pub(crate) handoff_chains: Vec<crate::core::handoff::HandoffChain>,
+    pub(crate) handoff_seq: u64,
+    pub(crate) review_prompt: Option<crate::ui::review_prompt::ReviewPrompt>,
+    pub(crate) review_links: Vec<crate::core::review::ReviewLink>,
+    pub(crate) pending_review_plans: std::collections::HashMap<
+        crate::core::machine::TabId,
+        crate::ui::review_prompt::PendingReviewPlan,
+    >,
+    pub(crate) review_seq: u64,
     pub(crate) maximized: Option<Entity<TerminalView>>,
     pub(crate) mod_hint_badges: bool,
     pub(crate) mod_hint_gen: u64,
@@ -1802,6 +1813,8 @@ impl Tty7App {
         // and what the files say through the content search.
         let panel_search =
             crate::ui::panel_search::PanelSearchState::new(file_search.clone(), window, cx);
+        let handoff_chains = WorkspaceStore::handoff_chains(cx, workspace);
+        let review_links = WorkspaceStore::review_links(cx, workspace);
         let mut app = Self {
             tabs,
             active,
@@ -1828,6 +1841,14 @@ impl Tty7App {
             closed: Vec::new(),
             renaming: None,
             worktree_prompt: None,
+            handoff_prompt: None,
+            pending_handoff: None,
+            handoff_chains,
+            handoff_seq: 0,
+            review_prompt: None,
+            review_links,
+            pending_review_plans: std::collections::HashMap::new(),
+            review_seq: 0,
             maximized: None,
             mod_hint_badges: false,
             mod_hint_gen: 0,
@@ -2034,6 +2055,22 @@ impl Tty7App {
             self.workspace,
             WindowState::from_bounds(self.window_bounds),
         );
+        let live_tabs: std::collections::HashSet<_> =
+            self.tabs.iter().map(|t| t.tree_id.get()).collect();
+        let active_chains: Vec<_> = self
+            .handoff_chains
+            .iter()
+            .filter(|c| c.nodes.iter().any(|n| live_tabs.contains(&n.tab_id)))
+            .cloned()
+            .collect();
+        WorkspaceStore::record_handoff_chains(cx, self.workspace, active_chains);
+        let active_reviews: Vec<_> = self
+            .review_links
+            .iter()
+            .filter(|l| live_tabs.contains(&l.review_tab_id))
+            .cloned()
+            .collect();
+        WorkspaceStore::record_review_links(cx, self.workspace, active_reviews);
         crate::ui::tree_sync::sync_window(self, cx);
     }
 
@@ -9943,6 +9980,8 @@ impl Render for Tty7App {
         } else {
             0.
         };
+        let handoff_banner = self.render_handoff_banner(window, cx);
+        let review_banner = self.render_review_banner(window, cx);
         let terminal_column = div()
             .flex_1()
             .min_w_0()
@@ -9950,6 +9989,8 @@ impl Render for Tty7App {
             .flex_col()
             .relative()
             .when_some(column_title_bar, |this, bar| this.child(bar))
+            .when_some(handoff_banner, |this, banner| this.child(banner))
+            .when_some(review_banner, |this, banner| this.child(banner))
             .child(body_area)
             .children(column_overlays);
         let panel_row = div()
@@ -10546,6 +10587,12 @@ impl Render for Tty7App {
                 // clipped to the terminal area, which read as "only the
                 // terminal is busy".
                 .when_some(self.render_worktree_prompt_overlay(cx), |this, el| {
+                    this.child(el)
+                })
+                .when_some(self.render_handoff_prompt_overlay(cx), |this, el| {
+                    this.child(el)
+                })
+                .when_some(self.render_review_prompt_overlay(cx), |this, el| {
                     this.child(el)
                 })
                 // Same reason, and the ssh prompt has more claim to it than any

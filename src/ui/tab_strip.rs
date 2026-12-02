@@ -2139,35 +2139,153 @@ impl Tty7App {
         }
 
         let agent_session = this.tab_agent_session(index, window, cx);
-        if let Some((source, session)) = &agent_session
-            && let Some(label) = session.fork_label
-        {
+        let review_candidates = agent_session
+            .as_ref()
+            .map(|(source, _)| this.review_candidate_agents(source.read(cx).agent(), cx));
+        if let Some((source, session)) = &agent_session {
             if !in_repo {
                 menu = menu.separator();
             }
-            let forkable = session.forkable();
-            menu = menu.item(
-                PopupMenuItem::new(label)
-                    .action(Box::new(ForkAgentSession))
-                    .disabled(!forkable)
-                    .on_click({
-                        let app = app.clone();
-                        let source = source.clone();
-                        move |_, window, cx| {
+            if let Some(label) = session.fork_label {
+                let forkable = session.forkable();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .action(Box::new(ForkAgentSession))
+                        .disabled(!forkable)
+                        .on_click({
+                            let app = app.clone();
                             let source = source.clone();
-                            let _ = app.update(cx, |this, cx| {
-                                this.fork_agent_session(
-                                    index,
-                                    source,
-                                    crate::ui::app::ForkPlacement::NewTab,
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }
-                    }),
+                            move |_, window, cx| {
+                                let source = source.clone();
+                                let _ = app.update(cx, |this, cx| {
+                                    this.fork_agent_session(
+                                        index,
+                                        source,
+                                        crate::ui::app::ForkPlacement::NewTab,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }
+                        }),
+                );
+            }
+            let review_agents = review_candidates.unwrap_or_default();
+            let review_app = app.clone();
+            let review_source = source.clone();
+            menu = menu.submenu(
+                t(L10nKey::TabContextReview),
+                window,
+                cx,
+                move |mut sub, _window, _cx| {
+                    sub = sub
+                        .min_w(px(260.))
+                        .item(
+                            PopupMenuItem::element(move |_window, cx| {
+                                let success = cx.theme().success;
+                                let muted = cx.theme().muted_foreground;
+                                v_flex()
+                                    .gap(px(2.))
+                                    .py(px(2.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(t(L10nKey::ReviewMenuHeader)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(success)
+                                                    .child(t(L10nKey::ReviewMenuPlanFirstBadge)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(muted)
+                                            .child(t(L10nKey::ReviewMenuSubtitle)),
+                                    )
+                            })
+                            .disabled(true),
+                        )
+                        .separator();
+                    for agent in review_agents.iter().copied() {
+                        let app = review_app.clone();
+                        let source = review_source.clone();
+                        sub = sub.item(
+                            PopupMenuItem::element(move |_window, cx| {
+                                let muted = cx.theme().muted_foreground;
+                                let fg = cx.theme().foreground;
+                                let icon = if let Some(path) = agent.colour_icon_path() {
+                                    gpui::img(path)
+                                        .flex_shrink_0()
+                                        .size(px(15.))
+                                        .into_any_element()
+                                } else {
+                                    gpui::svg()
+                                        .path(agent.icon_path())
+                                        .flex_shrink_0()
+                                        .size(px(15.))
+                                        .text_color(muted)
+                                        .into_any_element()
+                                };
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_color(fg)
+                                    .child(icon)
+                                    .child(agent.display_name())
+                            })
+                            .on_click(move |_, window, cx| {
+                                let source = source.clone();
+                                let _ = app.update(cx, |this, cx| {
+                                    this.start_independent_review(
+                                        index,
+                                        source,
+                                        agent,
+                                        crate::core::review::ReviewScope::Recent,
+                                        None,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                        );
+                    }
+                    let custom_app = review_app.clone();
+                    let custom_source = review_source.clone();
+                    sub.separator()
+                        .item(PopupMenuItem::new(t(L10nKey::ReviewMenuCustom)).on_click(
+                            move |_, window, cx| {
+                                let source = custom_source.clone();
+                                let _ = custom_app.update(cx, |this, cx| {
+                                    this.open_review_prompt(index, source, window, cx)
+                                });
+                            },
+                        ))
+                },
             );
+            menu = menu.item(PopupMenuItem::new(t(L10nKey::TabContextHandoff)).on_click({
+                let app = app.clone();
+                let source = source.clone();
+                move |_, window, cx| {
+                    let source = source.clone();
+                    let _ = app.update(cx, |this, cx| {
+                        this.open_handoff_prompt(index, source, window, cx)
+                    });
+                }
+            }));
         }
+        // Read again: the submenu above needed `cx` mutably.
+        let this = entity.read(cx);
 
         // The connection this tab is on, editable from the tab itself. A
         // hostname or password typed wrong used to be fixable only by finding

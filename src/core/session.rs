@@ -179,6 +179,58 @@ impl WorkspaceStore {
         }
     }
 
+    pub fn handoff_chains(
+        cx: &gpui::App,
+        id: WorkspaceId,
+    ) -> Vec<tty7_core::core::handoff::HandoffChain> {
+        Self::all(cx)
+            .get(id)
+            .map(|view| view.handoff_chains.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn record_handoff_chains(
+        cx: &mut gpui::App,
+        id: WorkspaceId,
+        chains: Vec<tty7_core::core::handoff::HandoffChain>,
+    ) {
+        let Some(store) = Self::try_store(cx) else {
+            return;
+        };
+        if let Some(view) = store.views.get_mut(id)
+            && view.handoff_chains != chains
+        {
+            view.handoff_chains = chains;
+            store.views.save();
+        }
+    }
+
+    pub fn review_links(
+        cx: &gpui::App,
+        id: WorkspaceId,
+    ) -> Vec<tty7_core::core::review::ReviewLink> {
+        Self::all(cx)
+            .get(id)
+            .map(|view| view.review_links.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn record_review_links(
+        cx: &mut gpui::App,
+        id: WorkspaceId,
+        links: Vec<tty7_core::core::review::ReviewLink>,
+    ) {
+        let Some(store) = Self::try_store(cx) else {
+            return;
+        };
+        if let Some(view) = store.views.get_mut(id)
+            && view.review_links != links
+        {
+            view.review_links = links;
+            store.views.save();
+        }
+    }
+
     pub fn host_of(cx: &gpui::App, id: WorkspaceId) -> HostId {
         host_for(Self::all(cx), id)
     }

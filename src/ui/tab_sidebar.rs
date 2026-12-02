@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent};
-use gpui_component::menu::{ContextMenu, ContextMenuExt as _, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -249,6 +249,119 @@ fn tree_light(
             window
                 .paint_quad(gpui::fill(bounds, color).corner_radii(gpui::Corners::all(px(radius))));
         }
+    }
+}
+
+/// Draw green relay arrows between adjacent source (`已交棒`) and target
+/// (`接棒 #N`) rows inside the same sidebar group.
+fn paint_handoff_links(
+    pairs: &[(usize, usize)],
+    rows: &[Bounds<Pixels>],
+    has_header: bool,
+    ink: gpui::Hsla,
+    window: &mut Window,
+) {
+    let avatar_offset = row_metrics::ROW_PAD
+        + if has_header {
+            row_metrics::TREE + row_metrics::GAP
+        } else {
+            0.
+        }
+        + row_metrics::AVATAR_BOX * 0.5;
+    let half_avatar = row_metrics::AVATAR_BOX * 0.5;
+    for &(from_slot, to_slot) in pairs {
+        if from_slot.abs_diff(to_slot) != 1 {
+            continue;
+        }
+        let (Some(from_row), Some(to_row)) = (rows.get(from_slot), rows.get(to_slot)) else {
+            continue;
+        };
+        if from_row.size.height <= px(0.) || to_row.size.height <= px(0.) {
+            continue;
+        }
+        let x = from_row.left().as_f32() + avatar_offset;
+        let from_cy = from_row.center().y.as_f32();
+        let to_cy = to_row.center().y.as_f32();
+        let upward = to_cy < from_cy;
+        let (y_start, y_end, arrow_dy) = if upward {
+            (from_cy - half_avatar - 2., to_cy + half_avatar + 2., 4.5)
+        } else {
+            (from_cy + half_avatar + 2., to_cy - half_avatar - 2., -4.5)
+        };
+        if (y_end - y_start).abs() < 4. {
+            continue;
+        }
+        let mut line = gpui::PathBuilder::stroke(px(1.5));
+        line.move_to(gpui::point(px(x), px(y_start)));
+        line.line_to(gpui::point(px(x), px(y_end)));
+        tree_stroke(window, line, ink.opacity(0.85));
+
+        let mut arrow = gpui::PathBuilder::stroke(px(1.5));
+        arrow.move_to(gpui::point(px(x - 3.5), px(y_end + arrow_dy)));
+        arrow.line_to(gpui::point(px(x), px(y_end)));
+        arrow.line_to(gpui::point(px(x + 3.5), px(y_end + arrow_dy)));
+        tree_stroke(window, arrow, ink.opacity(0.95));
+
+        let dot = Bounds::new(
+            gpui::point(px(x - 2.5), px(y_start - 2.5)),
+            gpui::size(px(5.), px(5.)),
+        );
+        window.paint_quad(
+            gpui::fill(dot, ink.opacity(0.9)).corner_radii(gpui::Corners::all(px(2.5))),
+        );
+    }
+}
+
+/// Draw secondary L-shaped tree connectors from a parent session's avatar
+/// straight down and into each nested review child row's left edge.
+#[allow(clippy::too_many_arguments)]
+fn paint_review_links(
+    pairs: &[(usize, usize)],
+    rows: &[Bounds<Pixels>],
+    statuses: &[Option<crate::core::cli_agent::AgentStatus>],
+    has_header: bool,
+    base: gpui::Hsla,
+    working: gpui::Hsla,
+    waiting: gpui::Hsla,
+    window: &mut Window,
+) {
+    use crate::core::cli_agent::AgentStatus;
+    let scale = window.scale_factor();
+    let avatar_offset = row_metrics::ROW_PAD
+        + if has_header {
+            row_metrics::TREE + row_metrics::GAP
+        } else {
+            0.
+        }
+        + row_metrics::AVATAR_BOX * 0.5;
+    let half_avatar = row_metrics::AVATAR_BOX * 0.5;
+    for &(parent_slot, child_slot) in pairs {
+        let (Some(parent_row), Some(child_row)) = (rows.get(parent_slot), rows.get(child_slot))
+        else {
+            continue;
+        };
+        if parent_row.size.height <= px(0.) || child_row.size.height <= px(0.) {
+            continue;
+        }
+        let raw_x = parent_row.left().as_f32() + avatar_offset;
+        let x = ((raw_x - 0.5) * scale).round() / scale + 0.5;
+        let root_y = parent_row.center().y.as_f32() + half_avatar + 1.;
+        let tip = gpui::point(child_row.left(), child_row.center().y);
+        if tip.x.as_f32() <= x + 1. || tip.y.as_f32() <= root_y {
+            continue;
+        }
+        let branch = TreeBranch::new(x, root_y.min(tip.y.as_f32()), tip);
+        let status = statuses.get(child_slot).copied().flatten();
+        let ink = match status {
+            Some(AgentStatus::Waiting) => waiting.opacity(0.82),
+            Some(AgentStatus::Working) => working.opacity(0.65),
+            _ => base.opacity(0.85),
+        };
+        let mut path = gpui::PathBuilder::stroke(px(1.));
+        path.move_to(gpui::point(px(branch.x), px(branch.root_y)));
+        path.line_to(branch.point(branch.vertical()));
+        branch.elbow(&mut path);
+        tree_stroke(window, path, ink);
     }
 }
 
@@ -930,7 +1043,7 @@ impl Tty7App {
             // never answer to Ungrouped's fold.
             let folded =
                 section.name.is_some() && folds_apply && groups.is_folded(group_key.as_ref());
-            let mut rows: Vec<ContextMenu<Stateful<Div>>> = Vec::new();
+            let mut rows: Vec<Stateful<Div>> = Vec::new();
             // The header keeps counting every row the group has; folding only
             // stops them being drawn. Nothing downstream then registers a
             // rectangle for them, which is what keeps a pane from being
@@ -949,6 +1062,34 @@ impl Tty7App {
                 false => visible_by_section[group_ix].clone(),
             };
             let visible_tabs = visible.clone();
+            let handoff_pairs: Vec<(usize, usize)> = visible
+                .iter()
+                .enumerate()
+                .filter_map(|(to_slot, &to_idx)| {
+                    let to_id = self.tabs[to_idx].tree_id.get();
+                    let chain = self.handoff_chain_for_tab(to_id)?;
+                    let prev = chain.previous_of(to_id)?;
+                    let from_slot = visible
+                        .iter()
+                        .position(|&idx| self.tabs[idx].tree_id.get() == prev.tab_id)?;
+                    Some((from_slot, to_slot))
+                })
+                .collect();
+            let review_parent_slots: Vec<Option<usize>> = visible
+                .iter()
+                .map(|&child_idx| {
+                    let child_id = self.tabs[child_idx].tree_id.get();
+                    let link = self.review_link_for_tab(child_id)?;
+                    visible
+                        .iter()
+                        .position(|&idx| self.tabs[idx].tree_id.get() == link.source_tab_id)
+                })
+                .collect();
+            let review_pairs: Vec<(usize, usize)> = review_parent_slots
+                .iter()
+                .enumerate()
+                .filter_map(|(child_slot, parent_slot)| Some(((*parent_slot)?, child_slot)))
+                .collect();
             let tree_statuses: Vec<_> = visible
                 .iter()
                 .map(|&i| {
@@ -1005,6 +1146,10 @@ impl Tty7App {
                 let agent = tab.agent(cx).or_else(|| tab.asleep_agent());
                 let agent_status = tab.agent_status(cx);
                 let agent_unread = tab.agent_unread_count(cx);
+                let handoff_node = self.handoff_node_for_tab(tab.tree_id.get()).cloned();
+                let is_review_tab = self.review_link_for_tab(tab.tree_id.get()).is_some();
+                let is_nested_review_child = review_parent_slots[slot].is_some();
+                let review_child_count = self.active_review_count_for_parent(tab.tree_id.get());
                 let git_cwd = git_click(tab, window, cx);
                 let trailing_extra = if show_badges && badge_pos < 9 {
                     row_metrics::BADGE + row_metrics::GAP
@@ -1036,9 +1181,13 @@ impl Tty7App {
                 };
                 // Elision is measured against this budget so the label and
                 // branch never wrap or overflow into CSS truncation.
-                let label_avail =
-                    (row_metrics::text_budget(width) - trailing_extra - zoom_extra - status_extra)
-                        .max(48.);
+                let nested_extra = if is_nested_review_child { 28. } else { 0. };
+                let label_avail = (row_metrics::text_budget(width)
+                    - trailing_extra
+                    - zoom_extra
+                    - status_extra
+                    - nested_extra)
+                    .max(48.);
                 let title_size = 0.875 * rem;
                 let meta_size = META_REM * rem;
                 let title_font = if is_active && agent.is_none() {
@@ -1426,6 +1575,70 @@ impl Tty7App {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.))
+                                .when_some(
+                                    handoff_node.as_ref().and_then(|node| {
+                                        if node.handed_off {
+                                            Some((false, t(L10nKey::HandoffBadgePassed).to_string()))
+                                        } else if node.baton_index > 1 {
+                                            Some((
+                                                true,
+                                                t_fmt(
+                                                    L10nKey::HandoffBadgeReceived,
+                                                    &[("n", &node.baton_index.to_string())],
+                                                ),
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    }),
+                                    |line, (is_baton, badge)| {
+                                        let tone = if is_baton {
+                                            cx.theme().success
+                                        } else {
+                                            muted
+                                        };
+                                        line.child(
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!("sidebar-handoff-badge-{i}")
+                                                })
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(tone.opacity(if is_baton {
+                                                    0.45
+                                                } else {
+                                                    0.35
+                                                }))
+                                                .bg(tone.opacity(if is_baton { 0.14 } else { 0.08 }))
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_baton { tone } else { muted })
+                                                .child(badge),
+                                        )
+                                    },
+                                )
+                                .when(is_review_tab, |line| {
+                                    line.child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("sidebar-review-badge-{i}")
+                                            })
+                                            .flex_shrink_0()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(added_ink.opacity(0.45))
+                                            .bg(added_ink.opacity(0.14))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(added_ink)
+                                            .child(t(L10nKey::ReviewBadgeChild)),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -1444,6 +1657,28 @@ impl Tty7App {
                                         })
                                         .child(shown_title),
                                 )
+                                .when(review_child_count > 0, |line| {
+                                    line.child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("sidebar-review-count-{i}")
+                                            })
+                                            .flex_shrink_0()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(added_ink.opacity(0.45))
+                                            .bg(added_ink.opacity(0.14))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(added_ink)
+                                            .child(t_fmt(
+                                                L10nKey::ReviewBadgeParentCount,
+                                                &[("n", &review_child_count.to_string())],
+                                            )),
+                                    )
+                                })
                                 .when_some(relative_age, |line, age| {
                                     line.child(
                                         div()
@@ -1456,8 +1691,19 @@ impl Tty7App {
                                 }),
                         )
                         .map(|col| {
+                            let handed_off = handoff_node.as_ref().is_some_and(|n| n.handed_off)
+                                && !asleep
+                                && !matches!(
+                                    agent_status,
+                                    Some(
+                                        crate::core::cli_agent::AgentStatus::Working
+                                            | crate::core::cli_agent::AgentStatus::Waiting
+                                    )
+                                );
                             let status_label = if asleep {
                                 t(L10nKey::TabContextHibernate)
+                            } else if handed_off {
+                                t(L10nKey::HandoffBadgePassed)
                             } else {
                                 crate::ui::tab_strip::agent_status_label(agent_status)
                                     .unwrap_or_else(|| t(L10nKey::SidebarAgentReady))
@@ -1475,13 +1721,13 @@ impl Tty7App {
                                 .text_size(px(meta_size))
                                 .text_color(muted);
                             if show_dot {
-                                let has_custom_dot = status_dot.is_some();
+                                let has_custom_dot = !handed_off && status_dot.is_some();
                                 sub_row = sub_row
-                                    .children(status_dot.take())
+                                    .when(!handed_off, |row| row.children(status_dot.take()))
                                     .when(!has_custom_dot, |row| {
                                         row.child(
                                             div().flex_shrink_0().size(px(5.)).rounded_full().bg(
-                                                if asleep {
+                                                if asleep || handed_off {
                                                     muted
                                                 } else {
                                                     cx.theme().success
@@ -1547,6 +1793,7 @@ impl Tty7App {
 
                 let row = h_flex()
                     .id(("tab-row", i))
+                    .debug_selector(move || format!("sidebar-tab-row-{i}"))
                     .relative()
                     // What a screen reader announces and presses: the full
                     // title, not the elided one drawn.
@@ -1667,7 +1914,7 @@ impl Tty7App {
                             this.close_tab(i, window, cx);
                         }),
                     )
-                    .when(has_group_header, |row| {
+                    .when(has_group_header && !is_nested_review_child, |row| {
                         // Drawing lives on the group canvas; keep the same text budget.
                         row.child(div().flex_shrink_0().w(px(row_metrics::TREE)))
                     })
@@ -1742,9 +1989,18 @@ impl Tty7App {
                     });
 
                 let menu_app = cx.entity().downgrade();
-                rows.push(row.context_menu(move |menu, window, cx| {
+                let row_with_menu = row.context_menu(move |menu, window, cx| {
                     Tty7App::tab_context_menu(menu, i, true, &menu_app, window, cx)
-                }));
+                });
+                let wrapped = div()
+                    .id(("tab-row-slot", i))
+                    .w_full()
+                    .when(is_nested_review_child, |w| {
+                        let indent = if has_group_header { 52. } else { 28. };
+                        w.pl(px(indent))
+                    })
+                    .child(row_with_menu);
+                rows.push(wrapped);
             }
 
             // An empty pinned group is still drawn: it is kept until deleted.
@@ -1767,8 +2023,7 @@ impl Tty7App {
                 }
                 None => (0..rows.len()).collect(),
             };
-            let mut rows: Vec<Option<ContextMenu<Stateful<Div>>>> =
-                rows.into_iter().map(Some).collect();
+            let mut rows: Vec<Option<Stateful<Div>>> = rows.into_iter().map(Some).collect();
             let rows: Vec<AnyElement> = row_display
                 .into_iter()
                 .map(|slot| match &row_preview {
@@ -2373,32 +2628,68 @@ impl Tty7App {
                             let pulse = self.sidebar_tree_pulse.clone();
                             let working = cx.theme().accent;
                             let waiting = cx.theme().warning;
+                            let handoff_ink = cx.theme().success;
                             let has_header = section.name.is_some();
+                            let handoff_pairs = handoff_pairs.clone();
+                            let review_pairs = review_pairs.clone();
+                            let review_parent_slots = review_parent_slots.clone();
                             move |bounds, _, window, cx| {
-                                if !has_header || folded {
+                                if folded {
                                     return;
                                 }
-                                let root_y = bounds.top().as_f32()
-                                    + HEADER_HEIGHT
-                                    + if show_files_row {
-                                        FILES_ROW_HEIGHT / 2. + 2.5
-                                    } else {
-                                        0.
-                                    };
-                                let scale = window.scale_factor();
-                                let mut branches: Vec<_> = slots
-                                    .borrow()
-                                    .iter()
-                                    .zip(tree_statuses)
-                                    .filter(|(row, _)| row.size.height > px(0.))
-                                    .map(|(row, status)| {
-                                        (TreeBranch::for_row(*row, root_y, scale), status)
-                                    })
-                                    .collect();
-                                branches.sort_by(|a, b| a.0.tip.y.partial_cmp(&b.0.tip.y).unwrap());
-                                paint_sidebar_tree(
-                                    &branches, tree_ink, working, waiting, &pulse, window, cx,
-                                );
+                                let rows_ref = slots.borrow();
+                                if has_header {
+                                    let root_y = bounds.top().as_f32()
+                                        + HEADER_HEIGHT
+                                        + if show_files_row {
+                                            FILES_ROW_HEIGHT / 2. + 2.5
+                                        } else {
+                                            0.
+                                        };
+                                    let scale = window.scale_factor();
+                                    let mut branches: Vec<_> = rows_ref
+                                        .iter()
+                                        .enumerate()
+                                        .zip(tree_statuses.iter().copied())
+                                        .filter(|((slot, row), _)| {
+                                            row.size.height > px(0.)
+                                                && review_parent_slots
+                                                    .get(*slot)
+                                                    .copied()
+                                                    .flatten()
+                                                    .is_none()
+                                        })
+                                        .map(|((_, row), status)| {
+                                            (TreeBranch::for_row(*row, root_y, scale), status)
+                                        })
+                                        .collect();
+                                    branches
+                                        .sort_by(|a, b| a.0.tip.y.partial_cmp(&b.0.tip.y).unwrap());
+                                    paint_sidebar_tree(
+                                        &branches, tree_ink, working, waiting, &pulse, window, cx,
+                                    );
+                                    if !handoff_pairs.is_empty() {
+                                        paint_handoff_links(
+                                            &handoff_pairs,
+                                            &rows_ref,
+                                            has_header,
+                                            handoff_ink,
+                                            window,
+                                        );
+                                    }
+                                }
+                                if !review_pairs.is_empty() {
+                                    paint_review_links(
+                                        &review_pairs,
+                                        &rows_ref,
+                                        &tree_statuses,
+                                        has_header,
+                                        tree_ink,
+                                        working,
+                                        waiting,
+                                        window,
+                                    );
+                                }
                             }
                         },
                     )
@@ -4173,6 +4464,127 @@ mod fold_tests {
             assert_eq!(app.tabs.len(), 1);
             assert_eq!(app.tabs[0].tree_id.get(), kept);
             assert_eq!(app.active, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn handoff_chain_renders_sidebar_badges_links_and_top_banner(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::CLIAgent;
+        use crate::core::handoff::{HandoffChain, HandoffNode};
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let alpha = GroupKey::Auto(AutoKey::Repo(PathBuf::from("/w/alpha")));
+        let (tab_next, tab_prev) = app.update(&mut vcx, |app, cx| {
+            for i in 0..2 {
+                *app.tabs[i].auto_group.borrow_mut() = alpha.auto().cloned();
+            }
+            let next_id = app.tabs[0].tree_id.get();
+            let prev_id = app.tabs[1].tree_id.get();
+            app.handoff_chains.push(HandoffChain {
+                id: "chain-ui".into(),
+                nodes: vec![
+                    HandoffNode {
+                        tab_id: prev_id,
+                        baton_index: 1,
+                        agent: Some(CLIAgent::Antigravity),
+                        label: "origin task".into(),
+                        doc_path: Some(PathBuf::from(".tmp/handoffs/demo.md")),
+                        goal: None,
+                        handed_off: true,
+                    },
+                    HandoffNode {
+                        tab_id: next_id,
+                        baton_index: 2,
+                        agent: Some(CLIAgent::Claude),
+                        label: "续接 · origin task".into(),
+                        doc_path: Some(PathBuf::from(".tmp/handoffs/demo.md")),
+                        goal: Some("进入编码".into()),
+                        handed_off: false,
+                    },
+                ],
+            });
+            app.active = 0;
+            cx.notify();
+            (next_id, prev_id)
+        });
+        vcx.run_until_parked();
+
+        assert!(vcx.debug_bounds("sidebar-session-heading-0").is_some());
+        assert!(vcx.debug_bounds("sidebar-session-heading-1").is_some());
+        assert!(vcx.debug_bounds("sidebar-handoff-badge-0").is_some());
+        assert!(vcx.debug_bounds("sidebar-handoff-badge-1").is_some());
+        assert!(vcx.debug_bounds("handoff-banner-doc").is_some());
+        assert!(vcx.debug_bounds("handoff-banner-prev").is_some());
+        assert!(vcx.debug_bounds("handoff-timeline-pill-0").is_some());
+        assert!(vcx.debug_bounds("handoff-timeline-pill-1").is_some());
+
+        let prev_btn = vcx.debug_bounds("handoff-banner-prev").unwrap();
+        vcx.simulate_click(prev_btn.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.tabs[app.active].tree_id.get(), tab_prev);
+        });
+
+        let pill_next = vcx.debug_bounds("handoff-timeline-pill-1").unwrap();
+        vcx.simulate_click(pill_next.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.tabs[app.active].tree_id.get(), tab_next);
+        });
+    }
+
+    #[gpui::test]
+    fn review_subsession_renders_nested_sidebar_badges_and_top_banner(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::CLIAgent;
+        use crate::core::review::{ReviewLink, ReviewScope};
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let alpha = GroupKey::Auto(AutoKey::Repo(PathBuf::from("/w/alpha")));
+        let parent_id = app.update(&mut vcx, |app, cx| {
+            for i in 0..2 {
+                *app.tabs[i].auto_group.borrow_mut() = alpha.auto().cloned();
+            }
+            let parent_id = app.tabs[0].tree_id.get();
+            let child_id = app.tabs[1].tree_id.get();
+            app.review_links.push(ReviewLink {
+                id: "review-ui".into(),
+                source_tab_id: parent_id,
+                review_tab_id: child_id,
+                source_agent: Some(CLIAgent::Antigravity),
+                reviewer_agent: CLIAgent::Claude,
+                source_label: "交接文档".into(),
+                scope: ReviewScope::Recent,
+                focus: None,
+                context_path: PathBuf::from(".tmp/reviews/demo-context.md"),
+                plan_path: Some(PathBuf::from(".tmp/reviews/demo-plan.md")),
+                created_at: 1_764_640_000,
+            });
+            app.active = 1;
+            cx.notify();
+            parent_id
+        });
+        vcx.run_until_parked();
+
+        assert!(vcx.debug_bounds("sidebar-review-count-0").is_some());
+        assert!(vcx.debug_bounds("sidebar-review-badge-1").is_some());
+
+        let parent_row = vcx.debug_bounds("sidebar-tab-row-0").unwrap();
+        let child_row = vcx.debug_bounds("sidebar-tab-row-1").unwrap();
+        assert!(
+            child_row.left() > parent_row.left(),
+            "review child row must be indented under parent row"
+        );
+
+        assert!(vcx.debug_bounds("review-banner-parent").is_some());
+        assert!(vcx.debug_bounds("review-banner-context").is_some());
+        assert!(vcx.debug_bounds("review-banner-plan").is_some());
+        assert!(vcx.debug_bounds("review-banner-send-back").is_some());
+
+        let parent_btn = vcx.debug_bounds("review-banner-parent").unwrap();
+        vcx.simulate_click(parent_btn.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.tabs[app.active].tree_id.get(), parent_id);
         });
     }
 

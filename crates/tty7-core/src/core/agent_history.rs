@@ -114,6 +114,412 @@ pub fn session_title(roots: &Roots, key: &SessionKey) -> Option<String> {
     (!title.is_empty()).then(|| title.to_string())
 }
 
+/// Read the latest non-sidechain assistant reply for `key`, when the agent
+/// writes a structured transcript on disk. Returns `None` for agents without a
+/// supported transcript format so callers can fall back to terminal output.
+pub fn latest_assistant_reply(roots: &Roots, key: &SessionKey) -> Option<String> {
+    if key.id.trim().is_empty() {
+        return None;
+    }
+    match key.agent {
+        CLIAgent::Claude => {
+            latest_claude_reply(&roots.claude.join("projects"), CLIAgent::Claude, &key.id)
+        }
+        CLIAgent::QoderCLI => {
+            latest_claude_reply(&roots.qoder.join("projects"), CLIAgent::QoderCLI, &key.id)
+        }
+        CLIAgent::QoderCLICn => latest_claude_reply(
+            &roots.qoder_cn.join("projects"),
+            CLIAgent::QoderCLICn,
+            &key.id,
+        ),
+        CLIAgent::CodeBuddy => latest_claude_reply(
+            &roots.codebuddy.join("projects"),
+            CLIAgent::CodeBuddy,
+            &key.id,
+        ),
+        CLIAgent::Codex => {
+            let suffix = format!("-{}", key.id);
+            let mut files: Vec<_> = codex_files(&roots.codex)
+                .into_iter()
+                .filter(|file| {
+                    file.path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.ends_with(&suffix))
+                })
+                .collect();
+            files.sort_by_key(|file| std::cmp::Reverse(file.modified));
+            let file = files.into_iter().next()?;
+            let (_, tail) = ends(&file.path, file.len).ok()?;
+            let source = if tail.is_empty() {
+                std::fs::read_to_string(&file.path).ok()?
+            } else {
+                tail
+            };
+            codex_latest_reply(&source)
+        }
+        _ => None,
+    }
+}
+
+/// Distilled user instructions and assistant conclusions extracted read-only
+/// from a session's transcript for independent review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionContextSnapshot {
+    pub user_prompts: Vec<String>,
+    pub assistant_replies: Vec<String>,
+}
+
+impl SessionContextSnapshot {
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        if !self.user_prompts.is_empty() {
+            out.push_str("### 用户指令脉络\n\n");
+            for (idx, prompt) in self.user_prompts.iter().enumerate() {
+                out.push_str(&format!("{}. {}\n", idx + 1, prompt));
+            }
+        }
+        if !self.assistant_replies.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("### 近期助手结论\n\n");
+            for (idx, reply) in self.assistant_replies.iter().enumerate() {
+                out.push_str(&format!("#### 回复 #{}\n\n{}\n\n", idx + 1, reply));
+            }
+        }
+        out.trim_end().to_string()
+    }
+}
+
+/// Read-only context extraction from supported agent transcripts. Returns `None`
+/// for agents without a supported local transcript format so callers fall back
+/// to terminal scrollback.
+pub fn extract_session_context(
+    roots: &Roots,
+    key: &SessionKey,
+    full_session: bool,
+) -> Option<SessionContextSnapshot> {
+    if key.id.trim().is_empty() {
+        return None;
+    }
+    let source = match key.agent {
+        CLIAgent::Claude => read_claude_context_source(
+            &roots.claude.join("projects"),
+            CLIAgent::Claude,
+            &key.id,
+            full_session,
+        )?,
+        CLIAgent::QoderCLI => read_claude_context_source(
+            &roots.qoder.join("projects"),
+            CLIAgent::QoderCLI,
+            &key.id,
+            full_session,
+        )?,
+        CLIAgent::QoderCLICn => read_claude_context_source(
+            &roots.qoder_cn.join("projects"),
+            CLIAgent::QoderCLICn,
+            &key.id,
+            full_session,
+        )?,
+        CLIAgent::CodeBuddy => read_claude_context_source(
+            &roots.codebuddy.join("projects"),
+            CLIAgent::CodeBuddy,
+            &key.id,
+            full_session,
+        )?,
+        CLIAgent::Codex => {
+            let suffix = format!("-{}", key.id);
+            let mut files: Vec<_> = codex_files(&roots.codex)
+                .into_iter()
+                .filter(|file| {
+                    file.path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.ends_with(&suffix))
+                })
+                .collect();
+            files.sort_by_key(|file| std::cmp::Reverse(file.modified));
+            let file = files.into_iter().next()?;
+            read_context_source(&file.path, file.len, full_session)?
+        }
+        _ => return None,
+    };
+    let snapshot = match key.agent {
+        CLIAgent::Codex => codex_session_context(&source, full_session),
+        _ => claude_session_context(&source, full_session),
+    };
+    if snapshot.user_prompts.is_empty() && snapshot.assistant_replies.is_empty() {
+        None
+    } else {
+        Some(snapshot)
+    }
+}
+
+fn read_claude_context_source(
+    projects_root: &Path,
+    agent: CLIAgent,
+    session_id: &str,
+    full_session: bool,
+) -> Option<String> {
+    let mut files = claude_files(projects_root, agent);
+    files.retain(|file| file.path.file_stem().and_then(|s| s.to_str()) == Some(session_id));
+    files.sort_by_key(|file| std::cmp::Reverse(file.modified));
+    let file = files.into_iter().next()?;
+    read_context_source(&file.path, file.len, full_session)
+}
+
+fn read_context_source(path: &Path, len: u64, full_session: bool) -> Option<String> {
+    if !full_session {
+        let (head, tail) = ends(path, len).ok()?;
+        return Some(if tail.is_empty() { head } else { tail });
+    }
+    const MAX_FULL_BYTES: u64 = 2 * 1024 * 1024;
+    const FULL_HEAD_BYTES: u64 = 512 * 1024;
+    const FULL_TAIL_BYTES: u64 = 1536 * 1024;
+    if len <= MAX_FULL_BYTES {
+        return std::fs::read_to_string(path).ok();
+    }
+    let mut file = File::open(path).ok()?;
+    let mut head = Vec::new();
+    (&mut file)
+        .take(FULL_HEAD_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    file.seek(SeekFrom::Start(len.saturating_sub(FULL_TAIL_BYTES)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(FULL_TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    Some(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&head),
+        String::from_utf8_lossy(&tail)
+    ))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn keep_head_and_tail(mut items: Vec<String>, head_keep: usize, tail_keep: usize) -> Vec<String> {
+    let limit = head_keep + tail_keep;
+    if items.len() <= limit {
+        return items;
+    }
+    let mut kept: Vec<String> = items.drain(..head_keep).collect();
+    let tail_start = items.len().saturating_sub(tail_keep);
+    kept.extend(items.drain(tail_start..));
+    kept
+}
+
+fn claude_user_context_text(record: &Value) -> Option<String> {
+    if record.get("type").and_then(Value::as_str) != Some("user")
+        || record.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        || record.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        || record
+            .get("isVisibleInTranscriptOnly")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return None;
+    }
+    let content = record.get("message")?.get("content")?;
+    let raw = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let clean = strip_injected(&raw);
+    if clean.is_empty() || clean.starts_with('<') || clean.starts_with("Caveat:") {
+        return None;
+    }
+    Some(truncate_chars(clean, 600))
+}
+
+fn claude_assistant_context_text(record: &Value) -> Option<String> {
+    if record.get("type").and_then(Value::as_str) != Some("assistant")
+        || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let parts = record
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)?;
+    let text: String = parts
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| truncate_chars(trimmed, 1200))
+}
+
+pub(crate) fn claude_session_context(jsonl: &str, full_session: bool) -> SessionContextSnapshot {
+    let mut prompts = Vec::new();
+    let mut replies = Vec::new();
+    for record in records(jsonl) {
+        if let Some(p) = claude_user_context_text(&record) {
+            prompts.push(p);
+        } else if let Some(r) = claude_assistant_context_text(&record) {
+            replies.push(r);
+        }
+    }
+    let user_prompts = if full_session {
+        keep_head_and_tail(prompts, 2, 14)
+    } else {
+        keep_head_and_tail(prompts, 0, 5)
+    };
+    let assistant_replies = keep_head_and_tail(replies, 0, if full_session { 3 } else { 2 });
+    SessionContextSnapshot {
+        user_prompts,
+        assistant_replies,
+    }
+}
+
+pub(crate) fn codex_session_context(jsonl: &str, full_session: bool) -> SessionContextSnapshot {
+    let mut prompts = Vec::new();
+    let mut replies = Vec::new();
+    for record in records(jsonl) {
+        let Some(payload) = record.get("payload") else {
+            continue;
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some("event_msg")
+                if payload.get("type").and_then(Value::as_str) == Some("user_message") =>
+            {
+                if let Some(msg) = str_field(payload, "message") {
+                    let clean = strip_injected(msg);
+                    if !clean.is_empty() && !clean.starts_with('<') {
+                        prompts.push(truncate_chars(clean, 600));
+                    }
+                }
+            }
+            Some("event_msg")
+                if payload.get("type").and_then(Value::as_str) == Some("agent_message") =>
+            {
+                if let Some(msg) = str_field(payload, "message") {
+                    replies.push(truncate_chars(msg, 1200));
+                }
+            }
+            Some("response_item")
+                if payload.get("type").and_then(Value::as_str) == Some("message")
+                    && payload.get("role").and_then(Value::as_str) == Some("assistant") =>
+            {
+                if let Some(parts) = payload.get("content").and_then(Value::as_array) {
+                    let text: String = parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect();
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        replies.push(truncate_chars(trimmed, 1200));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let user_prompts = if full_session {
+        keep_head_and_tail(prompts, 2, 14)
+    } else {
+        keep_head_and_tail(prompts, 0, 5)
+    };
+    let assistant_replies = keep_head_and_tail(replies, 0, if full_session { 3 } else { 2 });
+    SessionContextSnapshot {
+        user_prompts,
+        assistant_replies,
+    }
+}
+
+fn latest_claude_reply(projects_root: &Path, agent: CLIAgent, session_id: &str) -> Option<String> {
+    let mut files = claude_files(projects_root, agent);
+    files.retain(|file| file.path.file_stem().and_then(|s| s.to_str()) == Some(session_id));
+    files.sort_by_key(|file| std::cmp::Reverse(file.modified));
+    let file = files.into_iter().next()?;
+    let (_, tail) = ends(&file.path, file.len).ok()?;
+    let source = if tail.is_empty() {
+        std::fs::read_to_string(&file.path).ok()?
+    } else {
+        tail
+    };
+    claude_latest_reply(&source)
+}
+
+pub(crate) fn claude_latest_reply(jsonl: &str) -> Option<String> {
+    for record in records(jsonl).rev() {
+        if record.get("type").and_then(Value::as_str) != Some("assistant")
+            || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let Some(parts) = record
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let text: String = parts
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn codex_latest_reply(jsonl: &str) -> Option<String> {
+    for record in records(jsonl).rev() {
+        let Some(payload) = record.get("payload") else {
+            continue;
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some("event_msg")
+                if payload.get("type").and_then(Value::as_str) == Some("agent_message") =>
+            {
+                if let Some(msg) = str_field(payload, "message") {
+                    return Some(msg.to_string());
+                }
+            }
+            Some("response_item")
+                if payload.get("type").and_then(Value::as_str) == Some("message")
+                    && payload.get("role").and_then(Value::as_str) == Some("assistant") =>
+            {
+                if let Some(parts) = payload.get("content").and_then(Value::as_array) {
+                    let text: String = parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect();
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Repair missing Codex IDs before the host hands its saved panes to a client.
 /// A directory alone never identifies a conversation: the saved command or a
 /// UUID in the saved status title must identify it too.
@@ -2514,5 +2920,122 @@ mod tests {
                 (CLIAgent::Qwen, "w1".into(), "hi qwen".into()),
             ]
         );
+    }
+
+    #[test]
+    fn latest_reply_reads_claude_and_codex_ignoring_sidechains() {
+        let claude_jsonl = [
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "older"}]}}),
+            json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": "sidechain"}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "final summary"}]}}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert_eq!(
+            claude_latest_reply(&claude_jsonl).as_deref(),
+            Some("final summary")
+        );
+
+        let codex_jsonl = [
+            json!({"type": "event_msg", "payload": {"type": "agent_message", "message": "first"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "latest codex"}]}}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert_eq!(
+            codex_latest_reply(&codex_jsonl).as_deref(),
+            Some("latest codex")
+        );
+    }
+
+    #[test]
+    fn extract_session_context_handles_recent_and_full_scopes_for_claude_and_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path();
+
+        let claude_path = h.join(".claude/projects/p1/c1.jsonl");
+        std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        let mut claude_records = vec![
+            json!({"type": "user", "isMeta": true, "message": {"content": "meta noise"}}),
+            json!({"type": "user", "isSidechain": true, "message": {"content": "sidechain noise"}}),
+        ];
+        for i in 1..=7 {
+            claude_records.push(json!({
+                "type": "user",
+                "message": {"content": format!("<system-reminder>x</system-reminder>prompt {i}")}
+            }));
+            claude_records.push(json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": format!("reply {i}")}]}
+            }));
+        }
+        std::fs::write(
+            &claude_path,
+            claude_records
+                .into_iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let codex_path = h.join(".codex/sessions/2026/12/02/rollout-x-codex1.jsonl");
+        std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        let codex_jsonl = [
+            json!({"type": "session_meta", "payload": {"id": "codex1", "cwd": "/work"}}),
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "codex task 1"}}),
+            json!({"type": "event_msg", "payload": {"type": "agent_message", "message": "codex answer 1"}}),
+        ]
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(&codex_path, codex_jsonl).unwrap();
+
+        let roots = Roots::under(h);
+        let recent = extract_session_context(
+            &roots,
+            &SessionKey {
+                agent: CLIAgent::Claude,
+                id: "c1".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(recent.user_prompts.len(), 5);
+        assert_eq!(recent.user_prompts[0], "prompt 3");
+        assert_eq!(recent.assistant_replies, vec!["reply 6", "reply 7"]);
+
+        let full = extract_session_context(
+            &roots,
+            &SessionKey {
+                agent: CLIAgent::Claude,
+                id: "c1".into(),
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(full.user_prompts.len(), 7);
+        assert_eq!(full.user_prompts[0], "prompt 1");
+        assert_eq!(full.assistant_replies.len(), 3);
+        let md = full.to_markdown();
+        assert!(md.contains("用户指令脉络"));
+        assert!(md.contains("近期助手结论"));
+
+        let codex_ctx = extract_session_context(
+            &roots,
+            &SessionKey {
+                agent: CLIAgent::Codex,
+                id: "codex1".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(codex_ctx.user_prompts, vec!["codex task 1"]);
+        assert_eq!(codex_ctx.assistant_replies, vec!["codex answer 1"]);
     }
 }

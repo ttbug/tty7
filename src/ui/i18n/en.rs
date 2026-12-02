@@ -2413,6 +2413,61 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::TitlebarAttentionWaiting => "{n} waiting",
         L10nKey::TitlebarAttentionDone => "{n} done",
         L10nKey::TitlebarAttentionTip => "Jump to next agent needing attention",
+        L10nKey::TabContextHandoff => "Hand Off to New Session…",
+        L10nKey::HandoffDialogTitle => "Hand Off to New Session",
+        L10nKey::HandoffDialogSource => "From “{origin}”",
+        L10nKey::HandoffDialogInfo => {
+            "Sends a 3-part handoff summary prompt to the source session, saves the summary and Git changes to .tmp/handoffs/, and delivers a 1-line read guide to the new session."
+        }
+        L10nKey::HandoffDialogTargetAgent => "Target Agent (defaults to current, or switch agent)",
+        L10nKey::HandoffDialogGoalLabel => "Next-stage goal (optional)",
+        L10nKey::HandoffDialogGoalPlaceholder => {
+            "e.g. Start implementation, or add regression tests"
+        }
+        L10nKey::HandoffDialogConfirm => "Hand Off to New Session",
+        L10nKey::HandoffPendingNotice => "Generating 3-part handoff summary in source session…",
+        L10nKey::HandoffFinishNow => "Hand Off Now",
+        L10nKey::HandoffBadgeReceived => "Baton #{n}",
+        L10nKey::HandoffBadgePassed => "Handed Off",
+        L10nKey::HandoffBannerFrom => "From “{origin}”",
+        L10nKey::HandoffBannerDoc => "Handoff Doc",
+        L10nKey::HandoffBannerPrev => "Previous",
+        L10nKey::HandoffTimelineTitle => "Relay Timeline",
+        L10nKey::HandoffTimelineItem => "Baton #{n} · {label}",
+        L10nKey::HandoffDocMissing => "Handoff document not found: {path}",
+        L10nKey::HandoffTabClosed => "Previous baton session is closed",
+        L10nKey::HandoffPrefixContinue => "Continue · {label}",
+        L10nKey::TabContextReview => "Start Review",
+        L10nKey::ReviewMenuHeader => "Choose Independent Reviewer",
+        L10nKey::ReviewMenuPlanFirstBadge => "Plan First",
+        L10nKey::ReviewMenuSubtitle => {
+            "Default launch · Review plan first, edit only after approval"
+        }
+        L10nKey::ReviewMenuCustom => "Customize Scope & Focus…",
+        L10nKey::ReviewDialogTitle => "Start Independent Review",
+        L10nKey::ReviewDialogSource => "From “{origin}”",
+        L10nKey::ReviewDialogTargetAgent => "Target Reviewer Agent",
+        L10nKey::ReviewDialogScopeLabel => "Context Scope (prevents context bloat)",
+        L10nKey::ReviewDialogScopeRecent => "Recent changes & prompts (Recommended)",
+        L10nKey::ReviewDialogScopeFull => "Full session",
+        L10nKey::ReviewDialogFocusLabel => "Additional focus (optional)",
+        L10nKey::ReviewDialogFocusPlaceholder => {
+            "Optional: specify risks or constraints to watch closely (Enter to launch)"
+        }
+        L10nKey::ReviewDialogConfirm => "Create Review Sub-session",
+        L10nKey::ReviewBadgeChild => "Review",
+        L10nKey::ReviewBadgeParentCount => "{n} Review",
+        L10nKey::ReviewBannerBadge => "Review · Plan First",
+        L10nKey::ReviewBannerFrom => "From {origin} ({agent})",
+        L10nKey::ReviewBannerContextDoc => "Review Context",
+        L10nKey::ReviewBannerPlanDoc => "Review Plan",
+        L10nKey::ReviewBannerSendBack => "Send Back to Parent",
+        L10nKey::ReviewDocMissing => "Review document not found: {path}",
+        L10nKey::ReviewParentClosed => "Parent session is closed; cannot send back",
+        L10nKey::ReviewPlanEmpty => {
+            "No review plan captured yet; wait for completion or inspect output"
+        }
+        L10nKey::ReviewSentBackNotice => "Review plan sent back to parent session",
     }
 }
 

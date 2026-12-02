@@ -872,7 +872,9 @@ impl CLIAgent {
     pub fn prompt_args(self, prompt: &str) -> Option<Vec<String>> {
         match self {
             CLIAgent::Claude | CLIAgent::Codex => Some(vec![prompt.to_string()]),
-            CLIAgent::Gemini => Some(vec!["-i".to_string(), prompt.to_string()]),
+            CLIAgent::Gemini | CLIAgent::Antigravity => {
+                Some(vec!["-i".to_string(), prompt.to_string()])
+            }
             _ => None,
         }
     }

@@ -13,6 +13,7 @@ pub mod file_copy;
 pub mod file_tree;
 pub mod forwards;
 pub mod github;
+pub mod handoff_prompt;
 pub mod hints;
 pub mod home;
 #[allow(dead_code)]
@@ -40,6 +41,7 @@ pub mod prompt;
 pub mod remote_connect;
 pub mod remote_workspace;
 pub mod reorder;
+pub mod review_prompt;
 pub mod right_panel;
 pub mod rounding;
 pub mod scm;
