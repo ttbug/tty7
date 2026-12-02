@@ -2675,6 +2675,7 @@ impl Tty7App {
                     .children(empty_row)
             });
             let block = v_flex()
+                .debug_selector(move || format!("sidebar-group-card-{group_ix}"))
                 .relative()
                 .flex_shrink_0()
                 .w_full()
@@ -3287,6 +3288,7 @@ impl Tty7App {
         };
         v_flex()
             .id("sidebar-divider")
+            .flex_shrink_0()
             .relative()
             .w_full()
             .px_2()
@@ -6368,6 +6370,57 @@ mod fold_tests {
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn sidebar_divider_keeps_group_gap_when_list_scrolls(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 10);
+        vcx.simulate_resize(gpui::size(px(1200.), px(420.)));
+        app.update(&mut vcx, |app, cx| {
+            let pinned = label(app, "pinned-proj", cx);
+            app.set_tab_group(0, Some(pinned), cx);
+            app.set_tab_group(1, Some(pinned), cx);
+            for (g, pair) in [(0, [2, 3]), (1, [4, 5]), (2, [6, 7]), (3, [8, 9])] {
+                let root = format!("/w/auto-{g}");
+                for i in pair {
+                    plant_repo(app, i, &root, &root, cx);
+                }
+            }
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let divider = app
+            .update(&mut vcx, |app, _| app.sidebar_divider.get())
+            .expect("divider should be laid out between pinned and auto groups");
+        assert!(
+            (divider.size.height - px(GROUP_GAP)).abs() < px(0.5),
+            "divider must not shrink below GROUP_GAP ({GROUP_GAP}), got {:?}",
+            divider.size.height
+        );
+
+        let card0 = vcx
+            .debug_bounds("sidebar-group-card-0")
+            .expect("pinned card bounds");
+        let card1 = vcx
+            .debug_bounds("sidebar-group-card-1")
+            .expect("first auto card bounds");
+        let card2 = vcx
+            .debug_bounds("sidebar-group-card-2")
+            .expect("second auto card bounds");
+        let pinned_to_auto = card1.top() - card0.bottom();
+        let auto_to_auto = card2.top() - card1.bottom();
+        assert!(
+            (pinned_to_auto - px(GROUP_GAP)).abs() < px(0.5),
+            "pinned-to-auto gap ({pinned_to_auto:?}) should equal GROUP_GAP ({GROUP_GAP})"
+        );
+        assert!(
+            (auto_to_auto - px(GROUP_GAP)).abs() < px(0.5),
+            "auto-to-auto gap ({auto_to_auto:?}) should equal GROUP_GAP ({GROUP_GAP})"
+        );
     }
 
     #[gpui::test]
