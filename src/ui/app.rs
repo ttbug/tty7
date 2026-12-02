@@ -2110,7 +2110,7 @@ impl Tty7App {
     /// with no workspace named: a fresh one, which is also what a new window
     /// holds everywhere else it is offered.
     pub(crate) fn new_window(&self, cx: &mut App) {
-        crate::ui::windows::open(cx, None);
+        cx.defer(|cx| crate::ui::windows::open(cx, None));
     }
 
     fn prepare_window_close(&self, cx: &mut App) {
@@ -14324,6 +14324,159 @@ mod new_window_action_tests {
                 WindowRegistry::count(cx),
                 1,
                 "NewWindow has to reach windows::open with no window to bubble through"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn new_window_defers_open_past_entity_lease_and_draws_vertical_top_bar(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::core::config::TabBarPosition;
+
+        crate::core::config::pin_test_config_dir();
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            let mut cfg = Config::default();
+            cfg.tab_bar_position = TabBarPosition::Left;
+            cx.set_global(cfg);
+            crate::ui::keymap::init(cx);
+            WindowRegistry::init(cx);
+        });
+        let window = cx.add_window(|window, cx| {
+            let app =
+                cx.new(|cx| Tty7App::with_session(None, Some(Session::default()), window, cx));
+            gpui_component::Root::new(app, window, cx)
+        });
+        let app = window
+            .update(cx, |root, _, _| {
+                root.view()
+                    .clone()
+                    .downcast::<Tty7App>()
+                    .ok()
+                    .expect("window root wraps a Tty7App")
+            })
+            .unwrap();
+        let handle = window.into();
+        let weak = app.downgrade();
+        app.update(cx, |app, cx| {
+            WindowRegistry::register(cx, app.workspace, handle, weak);
+        });
+
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        vcx.background_executor.run_until_parked();
+
+        // Calling `new_window` while `app` holds an exclusive update lease must
+        // defer window creation until the lease ends; otherwise macOS's
+        // synchronous initial draw runs `tab_strip` -> `all_agent_rows` and
+        // panics trying to read the locked source `Tty7App`.
+        let first = app.update(&mut vcx, |app, cx| {
+            app.new_window(cx);
+            assert_eq!(
+                WindowRegistry::count(cx),
+                1,
+                "new_window must defer opening until the active Tty7App update lease is released"
+            );
+            app.workspace
+        });
+        vcx.background_executor.run_until_parked();
+
+        let second = vcx.update(|_, cx| {
+            let open = WindowRegistry::open_windows(cx);
+            assert_eq!(
+                open.len(),
+                2,
+                "deferred new_window must open a second window"
+            );
+            open.into_iter()
+                .find(|(id, _)| *id != first)
+                .expect("second window workspace is distinct")
+                .0
+        });
+        let second_handle = vcx
+            .update(|_, cx| WindowRegistry::window_for(cx, second))
+            .expect("second window handle is registered");
+        let second_app = vcx
+            .update(|_, cx| WindowRegistry::app_for(cx, second))
+            .and_then(|weak| weak.upgrade())
+            .expect("second window Tty7App is live");
+
+        // Ensure the new window is non-empty so `!show_chips` renders `tab_strip`
+        // -> `all_agent_rows` across both open windows without panicking.
+        let _stream = vcx
+            .update(|_, cx| {
+                second_handle.update(cx, |_, window, cx| {
+                    second_app.update(cx, |app2, cx| {
+                        let (pane, stream) = crate::terminal::view::quiet_test_pane(1, window, cx);
+                        if app2.tabs.is_empty() {
+                            app2.tabs
+                                .push(crate::ui::app::Tab::new(crate::ui::pane::Pane::leaf(
+                                    crate::ui::pane::PaneSlot::Ready(pane),
+                                )));
+                        }
+                        let rows = app2.all_agent_rows(cx);
+                        assert!(rows.is_empty());
+                        stream
+                    })
+                })
+            })
+            .unwrap();
+        let _ = vcx.update(|_, cx| second_handle.update(cx, |_, window, cx| window.draw(cx)));
+    }
+
+    #[gpui::test]
+    fn go_to_tab_in_new_window_defers_open_past_entity_lease(cx: &mut TestAppContext) {
+        use crate::core::session::{WindowViews, WorkspaceId, WorkspaceStore};
+        use tty7_core::core::machine::TabId;
+
+        crate::core::config::pin_test_config_dir();
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Config::default());
+            WorkspaceStore::install_for_test(cx, WindowViews::default());
+            crate::ui::keymap::init(cx);
+            WindowRegistry::init(cx);
+        });
+        let window = cx.add_window(|window, cx| {
+            let app =
+                cx.new(|cx| Tty7App::with_session(None, Some(Session::default()), window, cx));
+            gpui_component::Root::new(app, window, cx)
+        });
+        let app = window
+            .update(cx, |root, _, _| {
+                root.view()
+                    .clone()
+                    .downcast::<Tty7App>()
+                    .ok()
+                    .expect("window root wraps a Tty7App")
+            })
+            .unwrap();
+        let handle = window.into();
+        let weak = app.downgrade();
+        app.update(cx, |app, cx| {
+            WindowRegistry::register(cx, app.workspace, handle, weak);
+        });
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        vcx.background_executor.run_until_parked();
+
+        let target_ws = WorkspaceId::new();
+        let target_tab = TabId::new();
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.go_to_tab(target_ws, target_tab, true, window, cx);
+            assert_eq!(
+                WindowRegistry::count(cx),
+                1,
+                "go_to_tab must defer opening the target window until the lease ends"
+            );
+        });
+        vcx.background_executor.run_until_parked();
+
+        vcx.update(|_, cx| {
+            assert!(
+                WindowRegistry::window_for(cx, target_ws).is_some(),
+                "deferred go_to_tab must open the target workspace window after the lease ends"
             );
         });
     }

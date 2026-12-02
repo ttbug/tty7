@@ -1142,7 +1142,10 @@ impl Tty7App {
         self.close_switcher(window, cx);
         match row.adopt {
             Some((target, remote)) => self.open_remote_workspace(target, *remote, window, cx),
-            None if new_window => crate::ui::windows::open(cx, Some(row.id)),
+            None if new_window => {
+                let id = row.id;
+                cx.defer(move |cx| crate::ui::windows::open(cx, Some(id)));
+            }
             None => self.reveal_workspace(row.id, window, cx),
         }
     }
@@ -1718,7 +1721,7 @@ impl Tty7App {
         cx: &mut Context<Self>,
     ) {
         if new_window {
-            crate::ui::windows::open_at_tab(cx, ws, tab);
+            cx.defer(move |cx| crate::ui::windows::open_at_tab(cx, ws, tab));
             return;
         }
         if ws == self.workspace {
@@ -1728,7 +1731,7 @@ impl Tty7App {
         // A workspace that already has a window belongs to that window; anything
         // else comes here, the same as picking the workspace itself.
         if crate::ui::windows::WindowRegistry::window_for(cx, ws).is_some() {
-            crate::ui::windows::open_at_tab(cx, ws, tab);
+            cx.defer(move |cx| crate::ui::windows::open_at_tab(cx, ws, tab));
             return;
         }
         self.switch_workspace(Some(ws), window, cx);
@@ -3383,8 +3386,8 @@ fn row_menu(
                     move |_, window, cx| {
                         let _ = a2.update(cx, |this, cx| {
                             this.close_switcher(window, cx);
-                            crate::ui::windows::open(cx, Some(id));
                         });
+                        cx.defer(move |cx| crate::ui::windows::open(cx, Some(id)));
                     },
                 ),
             )

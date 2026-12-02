@@ -237,22 +237,32 @@ fn alternate_paste_default() -> &'static str {
     per_platform("", "ctrl-v")
 }
 
+const NEW_TAB_MAC_DEFAULT: &str = "secondary-t";
+
+const NEW_TAB_MAC_ALT_DEFAULT: &str = "secondary-n";
+
 fn extra_defaults() -> Vec<(&'static str, &'static str, &'static str)> {
-    vec![
+    let mut defaults = vec![
         (
             "InsertNewline",
             INSERT_NEWLINE_DEFAULT,
             INSERT_NEWLINE_ALT_DEFAULT,
         ),
         ("PasteText", paste_text_default(), PASTE_ALT_DEFAULT),
-    ]
+    ];
+    if cfg!(target_os = "macos") {
+        defaults.push(("NewTab", NEW_TAB_MAC_DEFAULT, NEW_TAB_MAC_ALT_DEFAULT));
+    }
+    defaults
 }
 
 fn extra_keystrokes(effective: &[(String, String)]) -> Vec<(&'static str, &'static str)> {
     extra_defaults()
         .into_iter()
-        .filter(|(action, primary, _)| {
-            !primary.is_empty() && effective.iter().any(|(a, k)| a == action && k == primary)
+        .filter(|(action, primary, extra)| {
+            !primary.is_empty()
+                && !extra.is_empty()
+                && effective.iter().any(|(a, k)| a == action && k == primary)
         })
         .map(|(action, _, extra)| (action, extra))
         .collect()
@@ -425,16 +435,11 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
     vec![
         ("NewTab", per_platform("secondary-t", "secondary-shift-t")),
         ("NewWorkspace", "secondary-shift-n"),
-        // Cmd+N is what "New Window" means on macOS, and nothing else here
-        // claims it. Off macOS both chords the convention offers are gone:
-        // Ctrl+N is a C0 byte the shell is owed, which
-        // `no_default_binding_sits_on_a_terminal_control_code` fails a build
-        // over, and Ctrl+Shift+N — where that same test says window actions
-        // belong — has been `NewWorkspace` for far longer than this action has
-        // existed. Minting an unguessable third chord would be worse than
-        // shipping unbound: the palette and the Keybindings page both carry
-        // this, so a key is one line of config away.
-        ("NewWindow", per_platform("secondary-n", "")),
+        // On macOS Cmd+N joins Cmd+T on `NewTab` (via `extra_defaults`) so both
+        // open a new tab; `NewWindow` ships unbound and remains reachable from
+        // the palette and the Keybindings page. Off macOS Ctrl+N is a C0 byte
+        // the shell is owed, and Ctrl+Shift+N is `NewWorkspace`.
+        ("NewWindow", ""),
         // Closing the window is how tty7 is put away with every shell still
         // running, and Cmd+Q — the only chord a Mac user reaches for — stops
         // the server instead. Cmd+Shift+W is what "Close Window" means on
@@ -2081,27 +2086,9 @@ mod tests {
             .map(|(_, key)| key.clone())
             .expect("NewWindow has to be listed here or it cannot be bound at all");
         assert_eq!(
-            default,
-            if cfg!(target_os = "macos") {
-                "secondary-n"
-            } else {
-                ""
-            },
-            "macOS gets Cmd+N; off macOS this ships unbound on purpose"
+            default, "",
+            "NewWindow ships unbound by default; macOS spends Cmd+N on NewTab"
         );
-
-        // Ask the keymap rather than the table. A default can look bound and
-        // dispatch nothing — gpui folds shift into the punctuation glyph, so
-        // `secondary-shift-]` reached no action at all off macOS (#750). An
-        // exact match is also the conflict check: any other action holding
-        // this chord would show up in the list.
-        if !default.is_empty() {
-            assert_eq!(
-                dispatched(&effective, &default, "Terminal"),
-                vec![NewWindow::name_for_type()],
-                "{default} must reach NewWindow, and nothing else may answer it"
-            );
-        }
 
         // Unbound still has to mean bindable. `set_binding` only writes into
         // slots this table already has, and `make_binding` is what turns the
@@ -2117,6 +2104,60 @@ mod tests {
             dispatched(&effective, "ctrl-alt-shift-n", "Terminal"),
             vec![NewWindow::name_for_type()],
             "a chord the user assigns to NewWindow has to reach it"
+        );
+    }
+
+    #[test]
+    fn new_tab_ships_both_cmd_t_and_cmd_n_on_macos_and_retires_together() {
+        let effective: Vec<(String, String)> = default_bindings()
+            .into_iter()
+            .map(|(a, k)| (a.to_string(), k.to_string()))
+            .collect();
+        if cfg!(not(target_os = "macos")) {
+            assert!(
+                !extra_keystrokes(&effective)
+                    .iter()
+                    .any(|(a, k)| *a == "NewTab" && *k == "secondary-n"),
+                "Ctrl+N belongs to the shell off macOS"
+            );
+            return;
+        }
+        assert_eq!(
+            effective
+                .iter()
+                .find(|(a, _)| a == "NewTab")
+                .map(|(_, k)| k.as_str()),
+            Some("secondary-t")
+        );
+        assert!(extra_keystrokes(&effective).contains(&("NewTab", "secondary-n")));
+        for chord in ["secondary-t", "secondary-n"] {
+            for context in ["Terminal", "Workspace"] {
+                assert_eq!(
+                    dispatched(&effective, chord, context),
+                    vec![NewTab::name_for_type()],
+                    "{chord} must dispatch NewTab in {context}, not NewWindow"
+                );
+            }
+        }
+
+        let rebound = vec![("NewTab".to_string(), "secondary-alt-t".to_string())];
+        assert!(
+            !extra_keystrokes(&rebound)
+                .iter()
+                .any(|(a, _)| *a == "NewTab"),
+            "moving NewTab off its default must retire Cmd+N with it"
+        );
+        assert!(
+            dispatched(&rebound, "secondary-n", "Terminal").is_empty(),
+            "secondary-n must no longer dispatch NewTab after rebinding"
+        );
+
+        let unbound = vec![("NewTab".to_string(), String::new())];
+        assert!(
+            !extra_keystrokes(&unbound)
+                .iter()
+                .any(|(a, _)| *a == "NewTab"),
+            "unbinding NewTab must retire Cmd+N as well"
         );
     }
 
