@@ -1857,7 +1857,6 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SidebarDropToPin => "Перетащите сюда, чтобы закрепить",
         L10nKey::TabContextCloseTab => "Закрыть вкладку",
         L10nKey::TerminalContextClear => "Очистить",
-        L10nKey::TabContextCloseTabsBelow => "Закрыть вкладки ниже",
         L10nKey::TabContextMarkUnread => "Отметить непрочитанной",
         L10nKey::TabContextHibernate => "Перевести в спящий режим",
         L10nKey::TabContextWake => "Возобновить",

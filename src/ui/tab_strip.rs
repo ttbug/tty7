@@ -1324,6 +1324,25 @@ pub(crate) fn select_workspace_action(index: usize) -> Option<Box<dyn gpui::Acti
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabContextMenuOptions {
+    show_hibernate: bool,
+    show_copy_session_id: bool,
+    show_close_other_tabs: bool,
+    show_close_tabs_right: bool,
+}
+
+impl TabContextMenuOptions {
+    fn for_surface(from_sidebar: bool) -> Self {
+        Self {
+            show_hibernate: !from_sidebar,
+            show_copy_session_id: !from_sidebar,
+            show_close_other_tabs: !from_sidebar,
+            show_close_tabs_right: !from_sidebar,
+        }
+    }
+}
+
 impl Tty7App {
     pub(crate) const AVATAR_PX: f32 = 18.0;
 
@@ -1965,11 +1984,12 @@ impl Tty7App {
     pub(crate) fn tab_context_menu(
         menu: PopupMenu,
         index: usize,
-        below_wording: bool,
+        from_sidebar: bool,
         app: &gpui::WeakEntity<Self>,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
+        let options = TabContextMenuOptions::for_surface(from_sidebar);
         let Some(entity) = app.upgrade() else {
             return menu;
         };
@@ -2038,7 +2058,9 @@ impl Tty7App {
                     let _ = app.update(cx, |this, cx| this.wake_tab(index, window, cx));
                 }
             }));
-        } else if crate::ui::tree_sync::can_hibernate_on(cx, this.workspace) {
+        } else if options.show_hibernate
+            && crate::ui::tree_sync::can_hibernate_on(cx, this.workspace)
+        {
             menu = menu.item(
                 PopupMenuItem::new(t(L10nKey::TabContextHibernate))
                     .action(Box::new(HibernateTab))
@@ -2346,31 +2368,33 @@ impl Tty7App {
                 }),
         );
 
-        if let Some(session_id) = agent_session.map(|(_, s)| s.session_id) {
-            menu = menu.item(
-                PopupMenuItem::new(t(L10nKey::AppMenuCopySessionId))
-                    .action(Box::new(CopyAgentSessionId))
-                    .disabled(session_id.is_none())
-                    .on_click(move |_, _window, cx| {
-                        if let Some(id) = session_id.as_ref() {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.clone()));
-                        }
-                    }),
-            );
+        if options.show_copy_session_id {
+            if let Some(session_id) = agent_session.map(|(_, s)| s.session_id) {
+                menu = menu.item(
+                    PopupMenuItem::new(t(L10nKey::AppMenuCopySessionId))
+                        .action(Box::new(CopyAgentSessionId))
+                        .disabled(session_id.is_none())
+                        .on_click(move |_, _window, cx| {
+                            if let Some(id) = session_id.as_ref() {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.clone()));
+                            }
+                        }),
+                );
+            }
         }
 
-        menu.separator()
-            .item(
-                PopupMenuItem::new(t(L10nKey::TabContextCloseTab))
-                    .action(Box::new(CloseActiveTab))
-                    .on_click({
-                        let app = app.clone();
-                        move |_, window, cx| {
-                            let _ = app.update(cx, |this, cx| this.close_tab(index, window, cx));
-                        }
-                    }),
-            )
-            .item(
+        menu = menu.separator().item(
+            PopupMenuItem::new(t(L10nKey::TabContextCloseTab))
+                .action(Box::new(CloseActiveTab))
+                .on_click({
+                    let app = app.clone();
+                    move |_, window, cx| {
+                        let _ = app.update(cx, |this, cx| this.close_tab(index, window, cx));
+                    }
+                }),
+        );
+        if options.show_close_other_tabs {
+            menu = menu.item(
                 PopupMenuItem::new(t(L10nKey::AppMenuCloseOtherTabs))
                     .action(Box::new(CloseOtherTabs))
                     .disabled(tab_count <= 1)
@@ -2381,23 +2405,23 @@ impl Tty7App {
                                 app.update(cx, |this, cx| this.close_other_tabs(index, window, cx));
                         }
                     }),
-            )
-            .item(
-                PopupMenuItem::new(if below_wording {
-                    t(L10nKey::TabContextCloseTabsBelow)
-                } else {
-                    t(L10nKey::AppMenuCloseTabsRight)
-                })
-                .action(Box::new(CloseTabsToTheRight))
-                .disabled(index + 1 >= tab_count)
-                .on_click({
-                    let app = app.clone();
-                    move |_, window, cx| {
-                        let _ =
-                            app.update(cx, |this, cx| this.close_tabs_right_of(index, window, cx));
-                    }
-                }),
-            )
+            );
+        }
+        if options.show_close_tabs_right {
+            menu = menu.item(
+                PopupMenuItem::new(t(L10nKey::AppMenuCloseTabsRight))
+                    .action(Box::new(CloseTabsToTheRight))
+                    .disabled(index + 1 >= tab_count)
+                    .on_click({
+                        let app = app.clone();
+                        move |_, window, cx| {
+                            let _ = app
+                                .update(cx, |this, cx| this.close_tabs_right_of(index, window, cx));
+                        }
+                    }),
+            );
+        }
+        menu
     }
 
     pub(crate) fn tab_strip(
@@ -4893,5 +4917,27 @@ mod tests {
         let named = menu_agents(&few, &two, now);
         assert_eq!(named, vec![CLIAgent::Claude, CLIAgent::Codex]);
         assert_eq!(named.len(), few.len());
+    }
+
+    #[test]
+    fn tab_context_menu_options_hide_sidebar_excluded_items() {
+        assert_eq!(
+            TabContextMenuOptions::for_surface(true),
+            TabContextMenuOptions {
+                show_hibernate: false,
+                show_copy_session_id: false,
+                show_close_other_tabs: false,
+                show_close_tabs_right: false,
+            }
+        );
+        assert_eq!(
+            TabContextMenuOptions::for_surface(false),
+            TabContextMenuOptions {
+                show_hibernate: true,
+                show_copy_session_id: true,
+                show_close_other_tabs: true,
+                show_close_tabs_right: true,
+            }
+        );
     }
 }

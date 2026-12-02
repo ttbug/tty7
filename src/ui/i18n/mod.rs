@@ -1398,7 +1398,6 @@ l10n_keys! {
     SidebarDropToPin,
     TabContextCloseTab,
     TerminalContextClear,
-    TabContextCloseTabsBelow,
     TabContextMarkUnread,
     TabContextHibernate,
     TabContextWake,
