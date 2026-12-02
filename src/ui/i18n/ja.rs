@@ -2542,6 +2542,12 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
             "レビュー案をまだ抽出できていません。完了後に再度お試しください"
         }
         L10nKey::ReviewSentBackNotice => "独立レビュー案を親セッションへ送信しました",
+        L10nKey::ContextWatermarkBadge => "高水位警告",
+        L10nKey::ContextWatermarkMessage => {
+            "コンテキスト {pct}% ({used} / {limit}) · 自動圧縮に近づいています。新しいセッションへの引き継ぎを推奨します"
+        }
+        L10nKey::ContextWatermarkHandoff => "新しいセッションへ引き継ぐ",
+        L10nKey::ContextWatermarkDismiss => "今はしない",
     })
 }
 

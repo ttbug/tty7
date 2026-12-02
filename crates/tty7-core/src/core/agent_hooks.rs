@@ -358,22 +358,34 @@ fn claude_readout(event: &str, payload: &serde_json::Value, body: &mut serde_jso
     if let Some(mode) = str_of(payload.get("permission_mode")) {
         body["permission_mode"] = mode.into();
     }
+    let payload_model = str_of(payload.get("model"));
+    let transcript_path = str_of(payload.get("transcript_path"));
+    let mut turn_used_tokens: Option<u64> = None;
+    let mut transcript_model: Option<String> = None;
     // A new session names its model. After that only a finished turn says
     // which it is: the model that wrote the reply `Stop` carries. Any other
     // reply in the transcript may be from before a `/model`, or from before
     // a resume under another `--model` — and saying nothing beats that.
-    let model = str_of(payload.get("model")).or_else(|| {
+    let model = payload_model.clone().or_else(|| {
         if event != "stop" {
             return None;
         }
         let reply = str_of(payload.get("last_assistant_message"))?;
-        let path = str_of(payload.get("transcript_path"))?;
+        let path = transcript_path.as_deref()?;
         let prompt_id = str_of(payload.get("prompt_id"));
-        turn_reply_model(Path::new(&path), &reply, prompt_id.as_deref())
+        let info = turn_reply_info(Path::new(path), &reply, prompt_id.as_deref())?;
+        turn_used_tokens = info.used_tokens;
+        Some(info.model)
     });
     if let Some(model) = &model {
         body["model"] = model.clone().into();
     }
+
+    let catalogs = std::cell::OnceCell::new();
+    let get_catalogs = || catalogs.get_or_init(claude_model_catalogs);
+    let settings = std::cell::OnceCell::new();
+    let get_settings = || settings.get_or_init(claude_settings);
+
     // Claude says the level it is running at, when it says it — and at the
     // end of a turn it says it whenever the model takes one, so a finished
     // turn without it ran on a model that does not: that is reported as an
@@ -383,16 +395,57 @@ fn claude_readout(event: &str, payload: &serde_json::Value, body: &mut serde_jso
     // since the file may set it per model.
     let effort = str_of(payload.get("effort").and_then(|e| e.get("level"))).or_else(|| {
         let model = model.as_deref()?;
-        if event == "stop" || catalog_says_no_effort(&claude_model_catalogs(), model) {
+        if event == "stop" || catalog_says_no_effort(get_catalogs(), model) {
             return Some(String::new());
         }
         std::env::var("CLAUDE_CODE_EFFORT_LEVEL")
             .ok()
             .filter(|e| !e.is_empty())
-            .or_else(|| configured_effort(&claude_settings(), Some(model)))
+            .or_else(|| configured_effort(get_settings(), Some(model)))
     });
     if let Some(effort) = effort {
         body["effort"] = effort.into();
+    }
+
+    let source = str_of(payload.get("source"));
+    let should_read_usage = event == "stop"
+        || event == "tool-complete"
+        || (event == "session-start" && source.as_deref() == Some("resume"));
+    if should_read_usage {
+        let used = turn_used_tokens.or_else(|| {
+            let path = transcript_path.as_deref()?;
+            let tail = transcript_tail(Path::new(path), &mut None)?;
+            let (m, used) = claude_latest_transcript_usage(&tail)?;
+            transcript_model = m;
+            Some(used)
+        });
+        if let Some(used) = used {
+            let settings_model = str_of(get_settings().get("model"));
+            let env_model = std::env::var("ANTHROPIC_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let mut candidates: Vec<&str> = Vec::new();
+            for c in [
+                payload_model.as_deref(),
+                model.as_deref(),
+                transcript_model.as_deref(),
+                settings_model.as_deref(),
+                env_model.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !candidates.contains(&c) {
+                    candidates.push(c);
+                }
+            }
+            if let Some(window) = claude_context_window(get_catalogs(), &candidates, used)
+                && window > 0
+            {
+                body["context_used_tokens"] = used.into();
+                body["context_window_tokens"] = window.into();
+            }
+        }
     }
 }
 
@@ -411,7 +464,7 @@ fn codex_config_dir() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|h| h.join(".codex")))
 }
 
-/// What Codex says about its current model and reasoning effort.
+/// What Codex says about its current model, reasoning effort, and context window usage.
 fn codex_readout(event: &str, payload: &serde_json::Value, body: &mut serde_json::Value) {
     let codex_home = codex_config_dir();
     codex_readout_with_home(event, payload, codex_home.as_deref(), body);
@@ -429,7 +482,19 @@ fn codex_readout_with_home(
         .or_else(|| non_empty_str(payload.get("reasoning_effort")))
         .or_else(|| non_empty_str(payload.get("model_reasoning_effort")));
 
-    if model.is_none() || effort.is_none() {
+    let session_reset = event == "session-start"
+        && matches!(
+            non_empty_str(payload.get("source")).as_deref(),
+            Some("clear" | "startup")
+        );
+    let want_usage = !session_reset
+        && matches!(
+            event,
+            "stop" | "tool-complete" | "prompt-submit" | "session-start"
+        );
+    let mut context_usage: Option<(u64, u64)> = None;
+
+    if model.is_none() || effort.is_none() || want_usage {
         let rollout = non_empty_str(payload.get("transcript_path"))
             .map(PathBuf::from)
             .or_else(|| {
@@ -437,16 +502,22 @@ fn codex_readout_with_home(
                 let session_id = non_empty_str(body.get("session_id"))?;
                 find_codex_rollout(&home.join("sessions"), &format!("-{session_id}"), 0)
             });
-        if let Some((turn_model, turn_effort)) = rollout
+        if let Some(tail) = rollout
             .as_deref()
             .and_then(|path| transcript_tail(path, &mut None))
-            .and_then(|tail| codex_latest_turn_context(&tail))
         {
-            if model.is_none() {
-                model = turn_model;
+            if (model.is_none() || effort.is_none())
+                && let Some((turn_model, turn_effort)) = codex_latest_turn_context(&tail)
+            {
+                if model.is_none() {
+                    model = turn_model;
+                }
+                if effort.is_none() {
+                    effort = turn_effort;
+                }
             }
-            if effort.is_none() {
-                effort = turn_effort;
+            if want_usage {
+                context_usage = codex_latest_context_usage(&tail);
             }
         }
     }
@@ -469,6 +540,12 @@ fn codex_readout_with_home(
     }
     if let Some(effort) = effort {
         body["effort"] = effort.into();
+    }
+    if let Some((used, window)) = context_usage
+        && window > 0
+    {
+        body["context_used_tokens"] = used.into();
+        body["context_window_tokens"] = window.into();
     }
 }
 
@@ -518,6 +595,61 @@ fn codex_latest_turn_context(tail: &str) -> Option<(Option<String>, Option<Strin
             .or_else(|| non_empty_str(p.get("reasoning_effort")))
             .or_else(|| non_empty_str(p.pointer("/collaboration_mode/settings/reasoning_effort")));
         return Some((model, effort));
+    }
+    None
+}
+
+/// Latest `(used_tokens, model_context_window)` in a Codex rollout tail.
+/// Stops at compaction markers so pre-compaction counts are never resurrected.
+fn codex_latest_context_usage(tail: &str) -> Option<(u64, u64)> {
+    for line in tail.lines().rev() {
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let record_type = record.get("type").and_then(|t| t.as_str());
+        if record_type == Some("compacted") {
+            return None;
+        }
+        if record_type != Some("event_msg") {
+            continue;
+        }
+        let Some(payload) = record.get("payload") else {
+            continue;
+        };
+        match payload.get("type").and_then(|t| t.as_str()) {
+            Some("context_compacted") => return None,
+            Some("token_count") => {
+                let Some(info) = payload.get("info").filter(|v| v.is_object()) else {
+                    continue;
+                };
+                let Some(window) = info
+                    .get("model_context_window")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&w| w > 0)
+                else {
+                    continue;
+                };
+                let Some(last) = info.get("last_token_usage").filter(|v| v.is_object()) else {
+                    continue;
+                };
+                let used = last
+                    .get("total_tokens")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0)
+                    .or_else(|| {
+                        let input = last.get("input_tokens").and_then(|v| v.as_u64())?;
+                        let output = last
+                            .get("output_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        Some(input.saturating_add(output))
+                    });
+                if let Some(used) = used {
+                    return Some((used, window));
+                }
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -668,24 +800,141 @@ fn catalog_says_no_effort(catalogs: &[serde_json::Value], model: &str) -> bool {
         })
 }
 
-/// The model that wrote `reply` to the prompt `prompt_id`, once the
-/// transcript has it as its latest words. Claude Code runs `Stop` before
-/// that write is always on disk, so this waits a little for it — reading
+struct ClaudeTurnInfo {
+    model: String,
+    used_tokens: Option<u64>,
+}
+
+/// The model and context usage that wrote `reply` to the prompt `prompt_id`,
+/// once the transcript has it as its latest words. Claude Code runs `Stop`
+/// before that write is always on disk, so this waits a little for it — reading
 /// the tail again only once the transcript has grown.
-fn turn_reply_model(path: &Path, reply: &str, prompt_id: Option<&str>) -> Option<String> {
+fn turn_reply_info(path: &Path, reply: &str, prompt_id: Option<&str>) -> Option<ClaudeTurnInfo> {
     let deadline = std::time::Instant::now() + TRANSCRIPT_CATCH_UP;
     let mut read = None;
     loop {
-        if let Some(model) =
-            transcript_tail(path, &mut read).and_then(|t| reply_model_in(&t, reply, prompt_id))
+        if let Some(info) =
+            transcript_tail(path, &mut read).and_then(|t| reply_info_in(&t, reply, prompt_id))
         {
-            return Some(model);
+            return Some(info);
         }
         if std::time::Instant::now() >= deadline {
             return None;
         }
         std::thread::sleep(TRANSCRIPT_POLL);
     }
+}
+
+#[cfg(test)]
+fn reply_model_in(jsonl: &str, reply: &str, prompt_id: Option<&str>) -> Option<String> {
+    reply_info_in(jsonl, reply, prompt_id).map(|info| info.model)
+}
+
+fn claude_message_context_tokens(message: &serde_json::Value) -> Option<u64> {
+    let usage = message.get("usage")?.as_object()?;
+    let input = usage.get("input_tokens").and_then(|v| v.as_u64());
+    let cache_create = usage
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if input.is_none() && cache_create == 0 && cache_read == 0 {
+        return None;
+    }
+    Some(
+        input
+            .unwrap_or(0)
+            .saturating_add(cache_create)
+            .saturating_add(cache_read),
+    )
+}
+
+fn claude_latest_transcript_usage(jsonl: &str) -> Option<(Option<String>, u64)> {
+    for line in jsonl.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let kind = entry.get("type").and_then(|t| t.as_str());
+        if kind == Some("system")
+            && entry.get("subtype").and_then(|s| s.as_str()) == Some("compact_boundary")
+        {
+            return None;
+        }
+        if kind != Some("assistant")
+            || entry.get("isSidechain").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let Some(message) = entry.get("message") else {
+            continue;
+        };
+        let model = message
+            .get("model")
+            .and_then(|m| m.as_str())
+            .filter(|m| !m.is_empty() && *m != "<synthetic>");
+        if message.get("model").and_then(|m| m.as_str()) == Some("<synthetic>") {
+            continue;
+        }
+        if let Some(used) = claude_message_context_tokens(message) {
+            return Some((model.map(str::to_string), used));
+        }
+    }
+    None
+}
+
+fn claude_context_window(
+    catalogs: &[serde_json::Value],
+    candidates: &[&str],
+    used_tokens: u64,
+) -> Option<u64> {
+    if candidates
+        .iter()
+        .any(|c| c.to_ascii_lowercase().contains("[1m]"))
+    {
+        return Some(1_000_000);
+    }
+    let primary = candidates.first().copied()?.trim();
+    if primary.is_empty() {
+        return None;
+    }
+    let base_model = primary.trim_end_matches("[1m]");
+    for entry in catalogs
+        .iter()
+        .filter_map(|c| c.pointer("/catalog/config/models")?.as_array())
+        .flatten()
+        .filter(|m| m.get("id").and_then(|id| id.as_str()) == Some(base_model))
+    {
+        let from_entry = entry
+            .get("context_window")
+            .or_else(|| entry.get("contextWindow"))
+            .or_else(|| entry.get("max_input_tokens"))
+            .or_else(|| entry.get("maxInputTokens"))
+            .or_else(|| entry.pointer("/limits/context_window"))
+            .or_else(|| entry.pointer("/limits/contextWindow"))
+            .or_else(|| entry.pointer("/limits/max_input_tokens"))
+            .or_else(|| entry.pointer("/limits/maxInputTokens"))
+            .and_then(|v| v.as_u64())
+            .filter(|&w| w > 0);
+        if let Some(w) = from_entry {
+            return Some(w);
+        }
+    }
+    let lower = base_model.to_ascii_lowercase();
+    let is_claude_family = lower.contains("claude-")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+        || lower.contains("fable");
+    if !is_claude_family {
+        return None;
+    }
+    if !lower.contains("haiku") && used_tokens > 200_000 {
+        return Some(1_000_000);
+    }
+    Some(200_000)
 }
 
 /// The transcript's last [`TRANSCRIPT_TAIL`] bytes, unless it is still the
@@ -704,23 +953,31 @@ fn transcript_tail(path: &Path, read: &mut Option<u64>) -> Option<String> {
     Some(String::from_utf8_lossy(&tail).into_owned())
 }
 
-/// The model of the transcript's latest main-thread words, when those words
-/// are `reply` and come after the prompt `prompt_id` names — the same words
-/// can close an earlier turn too. Subagents' entries are skipped — they may
-/// run on a model of their own — and so are the notices Claude Code writes
-/// as replies.
-fn reply_model_in(jsonl: &str, reply: &str, prompt_id: Option<&str>) -> Option<String> {
+/// The model and context usage of the transcript's latest main-thread words,
+/// when those words are `reply` and come after the prompt `prompt_id` names —
+/// the same words can close an earlier turn too. Subagents' entries are skipped
+/// — they may run on a model of their own — and so are the notices Claude Code
+/// writes as replies.
+fn reply_info_in(jsonl: &str, reply: &str, prompt_id: Option<&str>) -> Option<ClaudeTurnInfo> {
     let mut words = None;
+    let mut latest_usage = None;
     let mut prompted = prompt_id.is_none();
     for line in jsonl.lines() {
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         let kind = entry.get("type").and_then(|t| t.as_str());
+        if kind == Some("system")
+            && entry.get("subtype").and_then(|s| s.as_str()) == Some("compact_boundary")
+        {
+            latest_usage = None;
+            continue;
+        }
         if kind == Some("user") {
             if prompt_id.is_some() && entry.get("promptId").and_then(|p| p.as_str()) == prompt_id {
                 prompted = true;
                 words = None;
+                latest_usage = None;
             }
             continue;
         }
@@ -732,6 +989,13 @@ fn reply_model_in(jsonl: &str, reply: &str, prompt_id: Option<&str>) -> Option<S
         let Some(message) = entry.get("message") else {
             continue;
         };
+        if message.get("model").and_then(|m| m.as_str()) == Some("<synthetic>") {
+            continue;
+        }
+        let entry_usage = claude_message_context_tokens(message);
+        if entry_usage.is_some() {
+            latest_usage = entry_usage;
+        }
         let model = message.get("model").and_then(|m| m.as_str());
         let text: String = message
             .get("content")
@@ -741,14 +1005,17 @@ fn reply_model_in(jsonl: &str, reply: &str, prompt_id: Option<&str>) -> Option<S
             .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
             .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
             .collect();
-        if let Some(model) = model.filter(|m| *m != "<synthetic>")
+        if let Some(model) = model
             && !text.trim().is_empty()
         {
-            words = Some((model.to_string(), text));
+            words = Some((model.to_string(), text, entry_usage));
         }
     }
-    let (model, text) = words.filter(|_| prompted)?;
-    (text.trim() == reply.trim()).then_some(model)
+    let (model, text, entry_usage) = words.filter(|_| prompted)?;
+    (text.trim() == reply.trim()).then_some(ClaudeTurnInfo {
+        model,
+        used_tokens: entry_usage.or(latest_usage),
+    })
 }
 
 /// How much of an agent's message rides back to the terminal. It only ever
@@ -3950,6 +4217,175 @@ model_reasoning_effort = "low"
         .unwrap();
         assert_eq!(
             read_codex_config_defaults(&dir.path().join("config.toml")),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_context_usage_extracts_token_count_and_stops_at_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let rollout_dir = dir.path().join("sessions/2026/12/02");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout = rollout_dir.join("rollout-2026-12-02T10-00-00-ctx-1.jsonl");
+        std::fs::write(
+            &rollout,
+            concat!(
+                r#"{"type":"turn_context","payload":{"model":"gpt-5.4","effort":"high"}}"#,
+                "\n",
+                // Null info rate-limit update must not hide earlier token_count.
+                r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":380000,"cached_input_tokens":200000,"output_tokens":5000,"total_tokens":385000},"model_context_window":475000}}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let mut body = serde_json::json!({
+            "v": 1,
+            "agent": "codex",
+            "event": "stop",
+            "session_id": "ctx-1",
+        });
+        codex_readout_with_home("stop", &serde_json::json!({}), Some(dir.path()), &mut body);
+        assert_eq!(
+            body.get("context_used_tokens").and_then(|v| v.as_u64()),
+            Some(385_000)
+        );
+        assert_eq!(
+            body.get("context_window_tokens").and_then(|v| v.as_u64()),
+            Some(475_000)
+        );
+
+        // Fallback when total_tokens is absent: input_tokens + output_tokens (never add cached_input_tokens).
+        let fallback_tail = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100000,"cached_input_tokens":80000,"output_tokens":5000},"model_context_window":200000}}}"#;
+        assert_eq!(
+            codex_latest_context_usage(fallback_tail),
+            Some((105_000, 200_000))
+        );
+
+        // Compaction marker blocks reading pre-compaction token_count.
+        let compacted_tail = concat!(
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":190000},"model_context_window":200000}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"context_compacted"}}"#,
+            "\n",
+        );
+        assert_eq!(codex_latest_context_usage(compacted_tail), None);
+
+        // `session-start` with source=clear/startup ignores old rollout counts.
+        let mut clear_body = serde_json::json!({
+            "v": 1,
+            "agent": "codex",
+            "event": "session-start",
+            "session_id": "ctx-1",
+        });
+        codex_readout_with_home(
+            "session-start",
+            &serde_json::json!({"source": "clear"}),
+            Some(dir.path()),
+            &mut clear_body,
+        );
+        assert!(clear_body.get("context_used_tokens").is_none());
+    }
+
+    #[test]
+    fn claude_context_usage_extracts_tokens_and_resolves_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("claude.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","promptId":"p1","message":{"content":"go"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"model":"claude-opus-4-6","usage":{"input_tokens":1200,"cache_creation_input_tokens":800,"cache_read_input_tokens":160000,"output_tokens":400},"content":[{"type":"text","text":"All set."}]}}"#,
+                "\n",
+                r#"{"type":"assistant","isSidechain":true,"message":{"model":"claude-haiku-4-5","usage":{"input_tokens":999999},"content":[{"type":"text","text":"Side"}]}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"model":"<synthetic>","usage":{"input_tokens":999999},"content":[{"type":"text","text":"Synthetic"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let stop_seq = build_hook_sequence(
+            "claude",
+            "stop",
+            &serde_json::json!({
+                "session_id": "c-1",
+                "transcript_path": transcript,
+                "last_assistant_message": "All set.",
+                "prompt_id": "p1",
+            })
+            .to_string(),
+        );
+        let stop_ev = crate::core::cli_agent::parse_agent_event(
+            stop_seq
+                .strip_prefix(b"\x1b]")
+                .unwrap()
+                .strip_suffix(b"\x07")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stop_ev.readout.context_used_tokens, Some(162_000));
+        assert_eq!(stop_ev.readout.context_window_tokens, Some(200_000));
+        assert_eq!(stop_ev.readout.context_usage_percent(), Some(81));
+
+        // tool-complete reads usage without leaking model onto pre-reply readout.
+        let tool_seq = build_hook_sequence(
+            "claude",
+            "tool-complete",
+            &serde_json::json!({
+                "session_id": "c-1",
+                "transcript_path": transcript,
+            })
+            .to_string(),
+        );
+        let tool_ev = crate::core::cli_agent::parse_agent_event(
+            tool_seq
+                .strip_prefix(b"\x1b]")
+                .unwrap()
+                .strip_suffix(b"\x07")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tool_ev.readout.model, None);
+        assert_eq!(tool_ev.readout.context_used_tokens, Some(162_000));
+        assert_eq!(tool_ev.readout.context_window_tokens, Some(200_000));
+
+        // Compact boundary stops scanning past compaction.
+        let compacted = concat!(
+            r#"{"type":"assistant","message":{"model":"claude-opus-4-6","usage":{"input_tokens":180000},"content":[{"type":"text","text":"Old"}]}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"compact_boundary"}"#,
+            "\n",
+        );
+        assert_eq!(claude_latest_transcript_usage(compacted), None);
+
+        // Window resolution: [1m], catalog entry, >200k upgrade, and unknown custom model guard.
+        let catalog = vec![serde_json::json!({
+            "catalog": { "config": { "models": [
+                { "id": "custom-catalog-model", "max_input_tokens": 500_000 }
+            ] } }
+        })];
+        assert_eq!(
+            claude_context_window(&[], &["claude-opus-4-6[1m]"], 10_000),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            claude_context_window(&catalog, &["custom-catalog-model"], 10_000),
+            Some(500_000)
+        );
+        assert_eq!(
+            claude_context_window(&[], &["claude-sonnet-4-6"], 250_000),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            claude_context_window(&[], &["claude-haiku-4-5"], 210_000),
+            Some(200_000)
+        );
+        assert_eq!(
+            claude_context_window(&[], &["my-local-proxy-model"], 10_000),
             None
         );
     }

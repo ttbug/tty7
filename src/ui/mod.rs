@@ -3,6 +3,7 @@ pub mod agent_wheel;
 pub mod app;
 pub mod assets;
 pub mod code_editor;
+pub mod context_watermark;
 pub mod dialog;
 pub mod diff_list;
 pub mod diff_overlay;

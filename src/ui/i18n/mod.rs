@@ -1960,6 +1960,10 @@ l10n_keys! {
     ReviewParentClosed,
     ReviewPlanEmpty,
     ReviewSentBackNotice,
+    ContextWatermarkBadge,
+    ContextWatermarkMessage,
+    ContextWatermarkHandoff,
+    ContextWatermarkDismiss,
 }
 
 /// The source control strings that are translated but not yet displayed.

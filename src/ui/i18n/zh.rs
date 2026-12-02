@@ -2310,6 +2310,12 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::ReviewParentClosed => "父会话已关闭，无法发回修复",
         L10nKey::ReviewPlanEmpty => "暂未提取到审查方案输出，请等待审查完成或切回查看",
         L10nKey::ReviewSentBackNotice => "已将独立审查方案发回父会话修复",
+        L10nKey::ContextWatermarkBadge => "高水位红线",
+        L10nKey::ContextWatermarkMessage => {
+            "上下文 {pct}% ({used} / {limit}) · 即将触及原生有损压缩，建议换新窗"
+        }
+        L10nKey::ContextWatermarkHandoff => "交接至新会话",
+        L10nKey::ContextWatermarkDismiss => "暂不",
     })
 }
 

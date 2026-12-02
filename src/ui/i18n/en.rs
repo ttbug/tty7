@@ -2471,6 +2471,12 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "No review plan captured yet; wait for completion or inspect output"
         }
         L10nKey::ReviewSentBackNotice => "Review plan sent back to parent session",
+        L10nKey::ContextWatermarkBadge => "High Watermark",
+        L10nKey::ContextWatermarkMessage => {
+            "Context {pct}% ({used} / {limit}) · Approaching lossy compaction, consider handing off"
+        }
+        L10nKey::ContextWatermarkHandoff => "Hand Off to New Session",
+        L10nKey::ContextWatermarkDismiss => "Not Now",
     }
 }
 

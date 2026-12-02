@@ -1113,6 +1113,8 @@ pub struct Tty7App {
     pub(crate) pending_handoff: Option<crate::ui::handoff_prompt::PendingHandoff>,
     pub(crate) handoff_chains: Vec<crate::core::handoff::HandoffChain>,
     pub(crate) handoff_seq: u64,
+    pub(crate) context_watermarks:
+        crate::ui::context_watermark::ContextWatermarkTracker<gpui::EntityId>,
     pub(crate) review_prompt: Option<crate::ui::review_prompt::ReviewPrompt>,
     pub(crate) review_links: Vec<crate::core::review::ReviewLink>,
     pub(crate) pending_review_plans: std::collections::HashMap<
@@ -1848,6 +1850,7 @@ impl Tty7App {
             pending_handoff: None,
             handoff_chains,
             handoff_seq: 0,
+            context_watermarks: Default::default(),
             review_prompt: None,
             review_links,
             pending_review_plans: std::collections::HashMap::new(),
@@ -4963,6 +4966,7 @@ impl Tty7App {
             cx.notify();
             return;
         }
+        self.context_watermarks.remove(&view.entity_id());
         match self.tabs[index].pane.close_leaf(view.entity_id()) {
             // Not the asking close: the pane is already gone, so there is no
             // tab left to keep open if the answer were Cancel. Unsaved editor
@@ -5883,6 +5887,7 @@ impl Tty7App {
             .terminals()
             .iter()
             .map(|leaf| {
+                self.context_watermarks.remove(&leaf.entity_id());
                 let view = leaf.read(cx);
                 (view.pane_id, view.pane_route(), view.ssh_spec().is_some())
             })
@@ -9991,6 +9996,7 @@ impl Render for Tty7App {
             0.
         };
         let handoff_banner = self.render_handoff_banner(window, cx);
+        let context_watermark_banner = self.render_context_watermark_banner(window, cx);
         let review_banner = self.render_review_banner(window, cx);
         let terminal_column = div()
             .flex_1()
@@ -10000,6 +10006,7 @@ impl Render for Tty7App {
             .relative()
             .when_some(column_title_bar, |this, bar| this.child(bar))
             .when_some(handoff_banner, |this, banner| this.child(banner))
+            .when_some(context_watermark_banner, |this, banner| this.child(banner))
             .when_some(review_banner, |this, banner| this.child(banner))
             .child(body_area)
             .children(column_overlays);
@@ -11277,8 +11284,24 @@ fn build_terminal_view(
     cx.subscribe_in(
         &view,
         window,
+        |app, view, _: &crate::terminal::view::AgentContextUsageChanged, _window, cx| {
+            app.on_agent_context_usage_changed(&view, cx);
+        },
+    )
+    .detach();
+    cx.subscribe_in(
+        &view,
+        window,
         |app, _view, _: &crate::terminal::view::AgentSessionChanged, _window, cx| {
             app.save_session(cx);
+        },
+    )
+    .detach();
+    cx.subscribe_in(
+        &view,
+        window,
+        |app, view, _: &crate::terminal::view::AgentContextUsageChanged, _window, cx| {
+            app.on_agent_context_usage_changed(&view, cx);
         },
     )
     .detach();
@@ -11437,6 +11460,14 @@ pub(crate) fn new_terminal_native(
     cx.subscribe_in(&view, window, |app, view, _: &ChildExited, window, cx| {
         app.on_child_exited(view.clone(), window, cx);
     })
+    .detach();
+    cx.subscribe_in(
+        &view,
+        window,
+        |app, view, _: &crate::terminal::view::AgentContextUsageChanged, _window, cx| {
+            app.on_agent_context_usage_changed(&view, cx);
+        },
+    )
     .detach();
     cx.subscribe_in(
         &view,

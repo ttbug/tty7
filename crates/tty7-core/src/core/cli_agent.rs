@@ -1226,6 +1226,12 @@ pub struct AgentReadout {
     /// the agent runs a model that takes none.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Context tokens currently occupied in the session's active window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used_tokens: Option<u64>,
+    /// Total context window limit for the active model/session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
 }
 
 impl AgentReadout {
@@ -1240,6 +1246,19 @@ impl AgentReadout {
         take(&mut self.permission_mode, &newer.permission_mode);
         take(&mut self.model, &newer.model);
         take(&mut self.effort, &newer.effort);
+        take(&mut self.context_used_tokens, &newer.context_used_tokens);
+        take(
+            &mut self.context_window_tokens,
+            &newer.context_window_tokens,
+        );
+    }
+
+    /// Floor percentage of the context window currently occupied, clamped to 100.
+    pub fn context_usage_percent(&self) -> Option<u8> {
+        let used = self.context_used_tokens?;
+        let limit = self.context_window_tokens.filter(|&w| w > 0)?;
+        let pct = ((used as u128).saturating_mul(100)) / (limit as u128);
+        Some(pct.min(100) as u8)
     }
 }
 
@@ -1351,6 +1370,14 @@ impl AgentSessionState {
         }
         if let Some(cwd) = &ev.cwd {
             self.cwd = Some(cwd.clone());
+        }
+        if session_changed
+            || ev.kind == AgentEventKind::SessionEnd
+            || (ev.kind == AgentEventKind::SessionStart
+                && matches!(ev.source.as_deref(), Some("clear" | "compact" | "startup")))
+        {
+            self.readout.context_used_tokens = None;
+            self.readout.context_window_tokens = None;
         }
         self.readout.merge(&ev.readout);
         match ev.kind {
@@ -1537,6 +1564,141 @@ mod tests {
         assert_eq!(state.readout.permission_mode.as_deref(), Some("plan"));
         assert_eq!(state.readout.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(state.readout.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn context_usage_percent_uses_floor_and_guards_bounds() {
+        let readout = |used, limit| AgentReadout {
+            context_used_tokens: used,
+            context_window_tokens: limit,
+            ..Default::default()
+        };
+        assert_eq!(readout(None, Some(100)).context_usage_percent(), None);
+        assert_eq!(readout(Some(50), None).context_usage_percent(), None);
+        assert_eq!(readout(Some(50), Some(0)).context_usage_percent(), None);
+        assert_eq!(
+            readout(Some(79_999), Some(100_000)).context_usage_percent(),
+            Some(79)
+        );
+        assert_eq!(
+            readout(Some(80_000), Some(100_000)).context_usage_percent(),
+            Some(80)
+        );
+        assert_eq!(
+            readout(Some(385_000), Some(475_000)).context_usage_percent(),
+            Some(81)
+        );
+        assert_eq!(
+            readout(Some(95_000), Some(100_000)).context_usage_percent(),
+            Some(95)
+        );
+        assert_eq!(
+            readout(Some(150_000), Some(100_000)).context_usage_percent(),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn context_usage_round_trips_and_clears_on_session_reset() {
+        let with_ctx = parse_agent_event_body(
+            br#"{"v":1,"agent":"codex","event":"stop","session_id":"s-1","context_used_tokens":160000,"context_window_tokens":200000}"#,
+        )
+        .unwrap();
+        assert_eq!(with_ctx.readout.context_used_tokens, Some(160_000));
+        assert_eq!(with_ctx.readout.context_window_tokens, Some(200_000));
+
+        let without_ctx = parse_agent_event_body(
+            br#"{"v":1,"agent":"codex","event":"tool-complete","session_id":"s-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(without_ctx.readout.context_used_tokens, None);
+        assert_eq!(without_ctx.readout.context_window_tokens, None);
+
+        let mut state = AgentSessionState::default();
+        state.apply_event(&with_ctx);
+        assert_eq!(state.readout.context_usage_percent(), Some(80));
+
+        // Events without context usage keep the previous values in the same session.
+        state.apply_event(&without_ctx);
+        assert_eq!(state.readout.context_usage_percent(), Some(80));
+
+        // SessionStart(compact|clear|startup) clears stale context counts.
+        for source in ["compact", "clear", "startup"] {
+            state.apply_event(&with_ctx);
+            assert_eq!(state.readout.context_usage_percent(), Some(80));
+            state.apply_event(&AgentEvent {
+                agent: Some(CLIAgent::Claude),
+                kind: AgentEventKind::SessionStart,
+                session_id: Some("s-1".into()),
+                message: None,
+                cwd: None,
+                source: Some(source.into()),
+                readout: Default::default(),
+                prompt: None,
+            });
+            assert_eq!(state.readout.context_used_tokens, None);
+            assert_eq!(state.readout.context_window_tokens, None);
+        }
+
+        // SessionStart(resume) allows incoming usage to populate immediately.
+        state.apply_event(&AgentEvent {
+            agent: Some(CLIAgent::Claude),
+            kind: AgentEventKind::SessionStart,
+            session_id: Some("s-1".into()),
+            message: None,
+            cwd: None,
+            source: Some("resume".into()),
+            readout: AgentReadout {
+                context_used_tokens: Some(170_000),
+                context_window_tokens: Some(200_000),
+                ..Default::default()
+            },
+            prompt: None,
+        });
+        assert_eq!(state.readout.context_usage_percent(), Some(85));
+
+        // Changing session_id clears prior session usage.
+        state.apply_event(&AgentEvent {
+            agent: Some(CLIAgent::Claude),
+            kind: AgentEventKind::PromptSubmit,
+            session_id: Some("s-2".into()),
+            message: None,
+            cwd: None,
+            source: None,
+            readout: Default::default(),
+            prompt: None,
+        });
+        assert_eq!(state.readout.context_used_tokens, None);
+        assert_eq!(state.readout.context_window_tokens, None);
+
+        // SessionEnd clears context usage.
+        state.apply_event(&AgentEvent {
+            agent: Some(CLIAgent::Claude),
+            kind: AgentEventKind::Stop,
+            session_id: Some("s-2".into()),
+            message: None,
+            cwd: None,
+            source: None,
+            readout: AgentReadout {
+                context_used_tokens: Some(180_000),
+                context_window_tokens: Some(200_000),
+                ..Default::default()
+            },
+            prompt: None,
+        });
+        assert_eq!(state.readout.context_usage_percent(), Some(90));
+        state.apply_event(&AgentEvent {
+            agent: Some(CLIAgent::Claude),
+            kind: AgentEventKind::SessionEnd,
+            session_id: Some("s-2".into()),
+            message: None,
+            cwd: None,
+            source: None,
+            readout: Default::default(),
+            prompt: None,
+        });
+        assert_eq!(state.readout.context_used_tokens, None);
+        assert_eq!(state.readout.context_window_tokens, None);
     }
 
     #[test]

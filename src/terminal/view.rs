@@ -184,6 +184,10 @@ pub struct AgentSessionChanged;
 
 impl gpui::EventEmitter<AgentSessionChanged> for TerminalView {}
 
+pub struct AgentContextUsageChanged;
+
+impl gpui::EventEmitter<AgentContextUsageChanged> for TerminalView {}
+
 /// A coding agent started running in this pane: its foreground went from no
 /// agent to this one. What quick launch counts as the agent being used.
 pub struct AgentDetected(pub crate::core::cli_agent::CLIAgent);
@@ -500,6 +504,7 @@ pub struct TerminalView {
     last_agent_status: Option<crate::core::cli_agent::AgentStatus>,
     last_agent_turns: u64,
     last_agent_session: (Option<String>, Option<Vec<String>>),
+    last_context_usage: Option<(u64, u64)>,
     agent_title: super::agent_title::AgentTitle,
     agent_turn_started: Option<std::time::Instant>,
     /// The "finished" notification for a turn that just reached `Done`,
@@ -2075,6 +2080,7 @@ impl TerminalView {
             last_agent_status: None,
             last_agent_turns: 0,
             last_agent_session: (None, None),
+            last_context_usage: None,
             agent_title: super::agent_title::AgentTitle::default(),
             agent_turn_started: None,
             pending_finish_notice: None,
@@ -4862,6 +4868,17 @@ impl TerminalView {
         if identity != self.last_agent_session {
             self.last_agent_session = identity;
             cx.emit(AgentSessionChanged);
+        }
+
+        let context_usage = session.as_ref().and_then(|s| {
+            Some((
+                s.readout.context_used_tokens?,
+                s.readout.context_window_tokens?,
+            ))
+        });
+        if context_usage != self.last_context_usage {
+            self.last_context_usage = context_usage;
+            cx.emit(AgentContextUsageChanged);
         }
 
         let status = session.as_ref().map(|s| s.status);

@@ -2564,6 +2564,12 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::ReviewParentClosed => "Родительская сессия закрыта",
         L10nKey::ReviewPlanEmpty => "План ревью ещё не извлечён; дождитесь завершения ответа",
         L10nKey::ReviewSentBackNotice => "План ревью отправлен в родительскую сессию",
+        L10nKey::ContextWatermarkBadge => "Высокий порог",
+        L10nKey::ContextWatermarkMessage => {
+            "Контекст {pct}% ({used} / {limit}) · Скоро начнётся сжатие с потерями, лучше передать в новую сессию"
+        }
+        L10nKey::ContextWatermarkHandoff => "Передать в новую сессию",
+        L10nKey::ContextWatermarkDismiss => "Не сейчас",
     })
 }
 
