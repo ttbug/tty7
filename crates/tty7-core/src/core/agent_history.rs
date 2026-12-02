@@ -817,6 +817,7 @@ pub fn scan(roots: &Roots, known_dirs: &[PathBuf]) -> Vec<PastSession> {
     drop(cache);
 
     out.extend(opencode_sessions(roots));
+    out.extend(antigravity_sessions(roots));
     resolve_cursor_dirs(&mut out, known_dirs);
     out.sort_by_key(|s| std::cmp::Reverse(s.updated));
     out.truncate(MAX_SESSIONS);
@@ -1638,6 +1639,125 @@ fn content_text(content: &Value) -> Option<&str> {
                 .then(|| p.get("text").and_then(Value::as_str))
                 .flatten()
         }),
+        _ => None,
+    }
+}
+
+fn antigravity_sessions(roots: &Roots) -> Vec<PastSession> {
+    let db = roots.antigravity.join("conversation_summaries.db");
+    let Some(stamp) = db_stamp(&db) else {
+        return Vec::new();
+    };
+    let mut cache = DB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((seen, sessions)) = cache.get(&db)
+        && *seen == stamp
+    {
+        return sessions.clone();
+    }
+    let sessions = open_read_only(&db)
+        .map(|conn| read_antigravity(&conn))
+        .unwrap_or_default();
+    cache.insert(db, (stamp, sessions.clone()));
+    sessions
+}
+
+/// Antigravity CLI's top-level conversations, excluding nested subagent sessions.
+pub(crate) fn read_antigravity(conn: &rusqlite::Connection) -> Vec<PastSession> {
+    let rows = conn
+        .prepare(
+            "SELECT conversation_id, title, preview, workspace_uris, \
+                    CAST(strftime('%s', last_modified_time) AS INTEGER) \
+             FROM conversation_summaries \
+             WHERE parent_conversation_id = '' AND nesting_depth = 0 \
+             ORDER BY last_modified_time DESC LIMIT ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([MAX_SESSIONS as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        });
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+    rows.into_iter()
+        .filter_map(|(id, title, preview, uris_json, updated)| {
+            let id = id.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let clean = |s: &str| {
+                let t = s.trim();
+                (!t.is_empty())
+                    .then_some(t)
+                    .and_then(|t| real_title(Some(t)))
+            };
+            let title = clean(&title).or_else(|| clean(&preview))?;
+            let cwd = serde_json::from_str::<Vec<String>>(&uris_json)
+                .ok()
+                .and_then(|uris| uris.into_iter().find_map(|u| parse_file_uri_path(&u)));
+            Some(PastSession {
+                agent: CLIAgent::Antigravity,
+                id,
+                cwd,
+                title,
+                branch: None,
+                updated: updated.map_or(0, |s| s.max(0) as u64),
+            })
+        })
+        .collect()
+}
+
+fn parse_file_uri_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    let raw = &rest[slash..];
+    let mut bytes = Vec::with_capacity(raw.len());
+    let raw_bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%'
+            && i + 2 < raw_bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(raw_bytes[i + 1]), hex_val(raw_bytes[i + 2]))
+        {
+            bytes.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    // Strip leading slash before a Windows drive letter (`file:///C:/...`).
+    let normalized = if decoded.as_bytes().get(2) == Some(&b':')
+        && decoded.as_bytes().first() == Some(&b'/')
+        && decoded
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    Some(PathBuf::from(normalized))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
 }
@@ -3037,5 +3157,68 @@ mod tests {
         .unwrap();
         assert_eq!(codex_ctx.user_prompts, vec!["codex task 1"]);
         assert_eq!(codex_ctx.assistant_replies, vec!["codex answer 1"]);
+    }
+
+    #[test]
+    fn scan_includes_antigravity_cli_sessions_and_isolates_ide_db() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        let cli = home.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        let conn = rusqlite::Connection::open(cli.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                last_modified_time DATETIME NOT NULL,
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO conversation_summaries VALUES
+                ('agy-1', 'Recent sidebar task', 'fallback preview', '2026-12-02 10:11:01.647235+00:00', '[\"file:///Users/me/my%20repo/%E4%B8%AD%E6%96%87\"]', '', 0),
+                ('agy-2', '  ', 'Use preview when title is blank', '2026-12-02 09:00:00+00:00', '[\"file://localhost/Users/me/tty7\"]', '', 0),
+                ('agy-sub', 'Child subagent', 'ignore', '2026-12-02 11:00:00+00:00', '[\"file:///Users/me/tty7\"]', 'agy-1', 1);",
+        )
+        .unwrap();
+
+        let ide = home.path().join(".gemini/antigravity");
+        std::fs::create_dir_all(&ide).unwrap();
+        rusqlite::Connection::open(ide.join("conversation_summaries.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    last_modified_time DATETIME NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '[]',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO conversation_summaries VALUES
+                    ('ide-only', 'IDE session', '', '2026-12-02 12:00:00+00:00', '[\"file:///Users/me/ide\"]', '', 0);",
+            )
+            .unwrap();
+
+        let found = scan(&roots, &[]);
+        assert_eq!(found.len(), 2, "only top-level CLI sessions should appear");
+        assert_eq!(found[0].agent, CLIAgent::Antigravity);
+        assert_eq!(found[0].id, "agy-1");
+        assert_eq!(found[0].title, "Recent sidebar task");
+        assert_eq!(
+            found[0].cwd.as_deref(),
+            Some(Path::new("/Users/me/my repo/中文"))
+        );
+        assert_eq!(found[0].updated, 1796206261);
+        assert_eq!(found[1].id, "agy-2");
+        assert_eq!(found[1].title, "Use preview when title is blank");
+        assert_eq!(found[1].cwd.as_deref(), Some(Path::new("/Users/me/tty7")));
+        assert!(
+            !found
+                .iter()
+                .any(|s| s.id == "agy-sub" || s.id == "ide-only")
+        );
     }
 }

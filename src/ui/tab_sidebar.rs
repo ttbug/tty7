@@ -9,15 +9,19 @@ use gpui_component::input::{Input, InputEvent};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use std::path::{Path, PathBuf};
 
+use crate::core::agent_history::{PastSession, session_key};
 use crate::core::config::Config;
 use crate::core::group_key::{
     AutoKey, EntryWatch, GroupId, GroupKey, PinnedGroup, WorkspaceGroups, auto_key, auto_names,
-    pinned_names, place,
+    group_names, pinned_names, place,
 };
+use crate::core::session::SessionPane;
 use crate::terminal::git_status::GitStatusCache;
 use crate::ui::app::{TITLE_BAR_BORDER, Tab, TitleStripRow as _, Tty7App};
 use crate::ui::hints::tab_badge_label;
@@ -736,6 +740,126 @@ struct SidebarInfo {
     cwd: Option<SharedString>,
     /// Remote host, when the avatar only shows a dot for it.
     host: Option<SharedString>,
+}
+
+pub(crate) const RECENT_TASKS_DEFAULT_PROJECTS: usize = 8;
+pub(crate) const RECENT_TASKS_PER_PROJECT: usize = 10;
+const RECENT_TASKS_REFRESH_SECS: u64 = 15;
+
+#[derive(Default)]
+pub(crate) struct SidebarRecentState {
+    pub(crate) host: Option<crate::ui::host_ops::HostId>,
+    pub(crate) sessions: Vec<PastSession>,
+    pub(crate) expanded: HashSet<PathBuf>,
+    pub(crate) show_all_projects: bool,
+    pub(crate) in_flight: bool,
+    pub(crate) last_fetched: Option<Instant>,
+    pub(crate) generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecentProjectGroup {
+    pub(crate) dir: PathBuf,
+    pub(crate) label: String,
+    pub(crate) updated: u64,
+    pub(crate) sessions: Vec<PastSession>,
+}
+
+pub(crate) fn build_recent_task_groups(
+    sessions: &[PastSession],
+    active_sessions: &HashSet<String>,
+    hidden: &std::collections::BTreeSet<String>,
+    query: &str,
+) -> Vec<RecentProjectGroup> {
+    let q = query.trim().to_lowercase();
+    let mut by_dir: HashMap<PathBuf, Vec<PastSession>> = HashMap::new();
+    for s in sessions {
+        let Some(dir) = s.cwd.as_ref() else {
+            continue;
+        };
+        let key = session_key(s.agent, &s.id);
+        if hidden.contains(&key) || active_sessions.contains(&key) {
+            continue;
+        }
+        by_dir.entry(dir.clone()).or_default().push(s.clone());
+    }
+
+    let mut dirs: Vec<PathBuf> = by_dir.keys().cloned().collect();
+    dirs.sort();
+    let dir_refs: Vec<&PathBuf> = dirs.iter().collect();
+    let labels = group_names(&dir_refs);
+
+    let mut groups: Vec<RecentProjectGroup> = dirs
+        .into_iter()
+        .zip(labels)
+        .filter_map(|(dir, label)| {
+            let mut list = by_dir.remove(&dir)?;
+            list.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+            let mut seen_keys = HashSet::new();
+            list.retain(|s| seen_keys.insert(session_key(s.agent, &s.id)));
+
+            if !q.is_empty() {
+                let project_matches = label.to_lowercase().contains(&q)
+                    || dir.to_string_lossy().to_lowercase().contains(&q);
+                if !project_matches {
+                    list.retain(|s| {
+                        s.title.to_lowercase().contains(&q)
+                            || s.agent.display_name().to_lowercase().contains(&q)
+                    });
+                }
+            }
+            if list.is_empty() {
+                return None;
+            }
+            let updated = list.iter().map(|s| s.updated).max().unwrap_or(0);
+            list.truncate(RECENT_TASKS_PER_PROJECT);
+            Some(RecentProjectGroup {
+                dir,
+                label,
+                updated,
+                sessions: list,
+            })
+        })
+        .collect();
+
+    groups.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.dir.cmp(&b.dir)));
+    groups
+}
+
+fn collect_asleep_session_keys(pane: &SessionPane, out: &mut HashSet<String>) {
+    match pane {
+        SessionPane::Leaf {
+            agent: Some(agent),
+            agent_session_id: Some(id),
+            ..
+        } if !id.trim().is_empty() => {
+            out.insert(session_key(*agent, id));
+        }
+        SessionPane::Split { a, b, .. } => {
+            collect_asleep_session_keys(a, out);
+            collect_asleep_session_keys(b, out);
+        }
+        SessionPane::Leaf { .. } => {}
+    }
+}
+
+fn collect_active_session_keys(tabs: &[Tab], cx: &gpui::App) -> HashSet<String> {
+    let mut active = HashSet::new();
+    for tab in tabs {
+        for leaf in tab.pane.terminals() {
+            let view = leaf.read(cx);
+            if let Some(agent) = view.agent()
+                && let Some(id) = view.agent_session().and_then(|s| s.session_id)
+                && !id.trim().is_empty()
+            {
+                active.insert(session_key(agent, &id));
+            }
+        }
+        if let Some(layout) = tab.asleep_layout() {
+            collect_asleep_session_keys(layout, &mut active);
+        }
+    }
+    active
 }
 
 impl Tty7App {
@@ -2841,6 +2965,11 @@ impl Tty7App {
         if show_divider && !divider_drawn {
             list = list.child(self.sidebar_divider(divider_lit, divider_zone, cx));
         }
+        if let Some(recent_section) =
+            self.render_recent_tasks_section(&query, divider, rail_fill, now_ms, cx)
+        {
+            list = list.child(recent_section);
+        }
 
         // The room under the last row. Right-clicking a row opens that tab's
         // menu, so the list's own — new tab, new group — lives here rather
@@ -3243,6 +3372,406 @@ impl Tty7App {
                     &self.sidebar_chrome_hover,
                 ))
             })
+    }
+
+    /// Triggers an asynchronous host-aware scan for recent historical agent
+    /// sessions while respecting `RECENT_TASKS_REFRESH_SECS` cooldowns.
+    pub(crate) fn maybe_refresh_sidebar_recent(&mut self, cx: &mut Context<Self>) {
+        let host_id = self.spawn_host(cx);
+        if self.sidebar_recent.host != Some(host_id) {
+            self.sidebar_recent.host = Some(host_id);
+            self.sidebar_recent.sessions = crate::ui::app::last_sessions(host_id);
+            self.sidebar_recent.expanded.clear();
+            self.sidebar_recent.show_all_projects = false;
+            self.sidebar_recent.in_flight = false;
+            self.sidebar_recent.last_fetched = None;
+            self.sidebar_recent.generation = self.sidebar_recent.generation.wrapping_add(1);
+        }
+        if cfg!(test) || self.sidebar_recent.in_flight {
+            return;
+        }
+        let stale = self
+            .sidebar_recent
+            .last_fetched
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(RECENT_TASKS_REFRESH_SECS));
+        if !stale {
+            return;
+        }
+        let Some(host) = self.active_host(cx) else {
+            return;
+        };
+        let mut known_dirs: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .flat_map(|t| t.pane.terminals())
+            .filter_map(|leaf| leaf.read(cx).spawnable_cwd())
+            .collect();
+        known_dirs.sort();
+        known_dirs.dedup();
+
+        self.sidebar_recent.in_flight = true;
+        let generation = self.sidebar_recent.generation;
+        crate::ui::host_ops::HostOps::run(
+            host,
+            cx,
+            move |h| h.agent_sessions(&known_dirs),
+            move |this, found, cx| {
+                if this.sidebar_recent.generation != generation
+                    || this.sidebar_recent.host != Some(host_id)
+                {
+                    return;
+                }
+                this.sidebar_recent.in_flight = false;
+                this.sidebar_recent.last_fetched = Some(Instant::now());
+                match found {
+                    Ok(sessions) => {
+                        crate::ui::app::remember_sessions(host_id, sessions.clone());
+                        if this.sidebar_recent.sessions != sessions {
+                            this.sidebar_recent.sessions = sessions;
+                            cx.notify();
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("listing sidebar recent agent sessions: {e}");
+                    }
+                }
+            },
+        );
+    }
+
+    fn render_recent_tasks_section(
+        &self,
+        query: &str,
+        divider: gpui::Hsla,
+        rail_fill: gpui::Hsla,
+        now_ms: u64,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_sessions = collect_active_session_keys(&self.tabs, cx);
+        let cfg = cx.global::<Config>();
+        let groups = build_recent_task_groups(
+            &self.sidebar_recent.sessions,
+            &active_sessions,
+            &cfg.hidden_agent_sessions,
+            query,
+        );
+        if groups.is_empty() {
+            return None;
+        }
+
+        let total_projects = groups.len();
+        let filtering = !query.trim().is_empty();
+        let visible_limit = if filtering || self.sidebar_recent.show_all_projects {
+            total_projects
+        } else {
+            RECENT_TASKS_DEFAULT_PROJECTS.min(total_projects)
+        };
+        let home = crate::ui::path_display::home_for_host(cx, self.spawn_host(cx));
+
+        let mut section = v_flex()
+            .id("sidebar-recent-tasks")
+            .flex_shrink_0()
+            .w_full()
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .h(px(1.))
+                    .bg(divider.opacity(0.45))
+                    .my(px(4.)),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .w_full()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(2.))
+                    .py(px(2.))
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .font_features(tabular())
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t(L10nKey::SidebarRecentTasksLabel)),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(cx.theme().muted_foreground.opacity(0.14))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground.opacity(0.85))
+                            .child(total_projects.to_string()),
+                    ),
+            );
+
+        for (idx, group) in groups.iter().take(visible_limit).enumerate() {
+            let expanded = filtering || self.sidebar_recent.expanded.contains(&group.dir);
+            let dir_toggle = group.dir.clone();
+            let dir_menu = group.dir.clone();
+            let app_menu = cx.entity().downgrade();
+            let dir_tip = crate::ui::home::display_path(&group.dir, home.as_deref());
+
+            let project_row = h_flex()
+                .id(("sidebar-recent-project", idx))
+                .debug_selector(move || format!("sidebar-recent-project-{idx}"))
+                .flex_shrink_0()
+                .w_full()
+                .h(px(ROW_HEIGHT))
+                .items_center()
+                .gap(px(6.))
+                .px(px(4.))
+                .rounded(crate::ui::rounding::ROW_RADIUS)
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().foreground.opacity(0.04)))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(dir_tip.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    if !this.sidebar_recent.expanded.remove(&dir_toggle) {
+                        this.sidebar_recent.expanded.insert(dir_toggle.clone());
+                    }
+                    cx.notify();
+                }))
+                .context_menu(move |menu, _window, _cx| {
+                    let app = app_menu.clone();
+                    let dir = dir_menu.clone();
+                    menu.min_w(px(180.)).item(
+                        PopupMenuItem::new(t(L10nKey::SidebarRecentNewTabHere)).on_click(
+                            move |_, window, cx| {
+                                let _ = app.update(cx, |this, cx| {
+                                    this.new_tab_at(dir.clone(), window, cx);
+                                });
+                            },
+                        ),
+                    )
+                })
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    gpui::svg()
+                        .path("icons/folder.svg")
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(cx.theme().foreground.opacity(0.9))
+                        .child(group.label.clone()),
+                );
+
+            section = section.child(project_row);
+
+            if expanded {
+                for (s_idx, session) in group.sessions.iter().enumerate() {
+                    let agent = session.agent;
+                    let session_id = session.id.clone();
+                    let session_id_menu = session.id.clone();
+                    let session_id_copy = session.id.clone();
+                    let session_id_hide = session.id.clone();
+                    let cwd = session.cwd.clone();
+                    let cwd_menu = session.cwd.clone();
+                    let can_fork =
+                        crate::ui::agent_launch::fork_line(agent, &session.id, &cfg.agent_launch)
+                            .is_some();
+                    let age = format_relative_age(session.updated.saturating_mul(1000), now_ms);
+                    let tip_title = session.title.clone();
+                    let tip_sub = format!(
+                        "{} · {}",
+                        agent.display_name(),
+                        crate::ui::home::display_path(&group.dir, home.as_deref())
+                    );
+                    let app_menu = cx.entity().downgrade();
+
+                    let avatar: AnyElement = if let Some(path) = agent.colour_icon_path() {
+                        gpui::img(path)
+                            .flex_shrink_0()
+                            .size(px(14.))
+                            .into_any_element()
+                    } else {
+                        let ink = if !crate::ui::presets::needs_edge(agent.accent_rgb(), rail_fill)
+                        {
+                            gpui::rgb(agent.accent_rgb()).into()
+                        } else {
+                            cx.theme().foreground
+                        };
+                        gpui::svg()
+                            .path(agent.icon_path())
+                            .flex_shrink_0()
+                            .size(px(14.))
+                            .text_color(ink)
+                            .into_any_element()
+                    };
+
+                    let item_row = h_flex()
+                        .id(("sidebar-recent-session", (idx << 8) | s_idx))
+                        .debug_selector(move || format!("sidebar-recent-session-{idx}-{s_idx}"))
+                        .flex_shrink_0()
+                        .w_full()
+                        .h(px(28.))
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(22.))
+                        .pr(px(4.))
+                        .rounded(crate::ui::rounding::ROW_RADIUS)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().foreground.opacity(0.04)))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(format!("{tip_title}\n{tip_sub}"))
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.resume_session(agent, &session_id, cwd.clone(), false, window, cx);
+                        }))
+                        .context_menu(move |menu, _window, _cx| {
+                            let app_resume = app_menu.clone();
+                            let app_fork = app_menu.clone();
+                            let app_hide = app_menu.clone();
+                            let sid_resume = session_id_menu.clone();
+                            let sid_fork = session_id_menu.clone();
+                            let sid_copy = session_id_copy.clone();
+                            let sid_hide = session_id_hide.clone();
+                            let cwd_resume = cwd_menu.clone();
+                            let cwd_fork = cwd_menu.clone();
+                            let mut menu = menu.min_w(px(190.)).item(
+                                PopupMenuItem::new(t(L10nKey::SessionActionResume)).on_click(
+                                    move |_, window, cx| {
+                                        let _ = app_resume.update(cx, |this, cx| {
+                                            this.resume_session(
+                                                agent,
+                                                &sid_resume,
+                                                cwd_resume.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
+                            );
+                            if can_fork {
+                                menu = menu.item(
+                                    PopupMenuItem::new(t(L10nKey::CmdForkSession)).on_click(
+                                        move |_, window, cx| {
+                                            let _ = app_fork.update(cx, |this, cx| {
+                                                this.resume_session(
+                                                    agent,
+                                                    &sid_fork,
+                                                    cwd_fork.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            menu.item(
+                                PopupMenuItem::new(t(L10nKey::AppMenuCopySessionId)).on_click(
+                                    move |_, _window, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            sid_copy.clone(),
+                                        ));
+                                    },
+                                ),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new(t(L10nKey::SessionActionHide)).on_click(
+                                    move |_, _window, cx| {
+                                        let _ = app_hide.update(cx, |this, cx| {
+                                            this.update_config(cx, |cfg| {
+                                                cfg.hidden_agent_sessions
+                                                    .insert(session_key(agent, &sid_hide));
+                                            });
+                                            cx.notify();
+                                        });
+                                    },
+                                ),
+                            )
+                        })
+                        .child(avatar)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().foreground.opacity(0.85))
+                                .child(session.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_features(tabular())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(age),
+                        );
+
+                    section = section.child(item_row);
+                }
+            }
+        }
+
+        if !filtering && total_projects > RECENT_TASKS_DEFAULT_PROJECTS {
+            let label = if self.sidebar_recent.show_all_projects {
+                t(L10nKey::SidebarRecentShowLess).to_string()
+            } else {
+                t_fmt(
+                    L10nKey::SidebarRecentShowMore,
+                    &[(
+                        "n",
+                        &(total_projects - RECENT_TASKS_DEFAULT_PROJECTS).to_string(),
+                    )],
+                )
+            };
+            section = section.child(
+                h_flex()
+                    .id("sidebar-recent-toggle-more")
+                    .debug_selector(|| "sidebar-recent-toggle-more".to_string())
+                    .flex_shrink_0()
+                    .w_full()
+                    .h(px(26.))
+                    .items_center()
+                    .px(px(6.))
+                    .rounded(crate::ui::rounding::ROW_RADIUS)
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|s| {
+                        s.bg(cx.theme().foreground.opacity(0.04))
+                            .text_color(cx.theme().foreground)
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.sidebar_recent.show_all_projects =
+                            !this.sidebar_recent.show_all_projects;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        Some(section.into_any_element())
     }
 
     /// The boundary between the kept groups and the derived ones, recording
@@ -6424,6 +6953,103 @@ mod fold_tests {
     }
 
     #[gpui::test]
+    fn recent_tasks_renders_collapsed_projects_expands_and_toggles_show_more(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::core::cli_agent::CLIAgent;
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        vcx.simulate_resize(gpui::size(px(1200.), px(900.)));
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            let host_id = app.spawn_host(cx);
+            app.sidebar_recent.host = Some(host_id);
+            let mut sessions = Vec::new();
+            for i in 0..10usize {
+                let dir = PathBuf::from(format!("/w/recent-{i}"));
+                let base_ts = 10_000_u64 - (i as u64 * 100);
+                sessions.push(PastSession {
+                    agent: CLIAgent::Codex,
+                    id: format!("sess-{i}-a"),
+                    cwd: Some(dir.clone()),
+                    title: format!("Task {i} primary"),
+                    branch: None,
+                    updated: base_ts,
+                });
+                if i == 0 {
+                    sessions.push(PastSession {
+                        agent: CLIAgent::Antigravity,
+                        id: format!("sess-{i}-b"),
+                        cwd: Some(dir),
+                        title: "Task 0 secondary".into(),
+                        branch: None,
+                        updated: base_ts - 10,
+                    });
+                }
+            }
+            app.sidebar_recent.sessions = sessions;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        for selector in [
+            "sidebar-recent-project-0",
+            "sidebar-recent-project-1",
+            "sidebar-recent-project-2",
+            "sidebar-recent-project-3",
+            "sidebar-recent-project-4",
+            "sidebar-recent-project-5",
+            "sidebar-recent-project-6",
+            "sidebar-recent-project-7",
+        ] {
+            assert!(
+                vcx.debug_bounds(selector).is_some(),
+                "{selector} should render by default"
+            );
+        }
+        assert!(
+            vcx.debug_bounds("sidebar-recent-project-8").is_none(),
+            "projects beyond RECENT_TASKS_DEFAULT_PROJECTS stay hidden before clicking show more"
+        );
+        assert!(
+            vcx.debug_bounds("sidebar-recent-session-0-0").is_none(),
+            "recent project sessions should start collapsed"
+        );
+
+        let project0 = vcx
+            .debug_bounds("sidebar-recent-project-0")
+            .expect("project 0 bounds");
+        vcx.simulate_click(project0.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("sidebar-recent-session-0-0").is_some(),
+            "clicking recent project 0 expands its first session"
+        );
+        assert!(
+            vcx.debug_bounds("sidebar-recent-session-0-1").is_some(),
+            "clicking recent project 0 expands its second session"
+        );
+
+        let toggle_more = vcx
+            .debug_bounds("sidebar-recent-toggle-more")
+            .expect("show more toggle bounds");
+        vcx.simulate_click(toggle_more.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("sidebar-recent-project-8").is_some());
+        assert!(vcx.debug_bounds("sidebar-recent-project-9").is_some());
+    }
+
+    #[gpui::test]
     fn leaving_a_pinned_folder_follows_the_new_directory_or_target_folder(cx: &mut TestAppContext) {
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
 
@@ -7080,5 +7706,142 @@ mod tests {
         for pair in f1.windows(2) {
             assert!(pair[1].2 > pair[0].2);
         }
+    }
+
+    #[test]
+    fn build_recent_task_groups_groups_sorts_dedups_disambiguates_and_caps() {
+        use crate::core::cli_agent::CLIAgent;
+
+        let dir_alpha = PathBuf::from("/work/team-a/app");
+        let dir_beta = PathBuf::from("/work/team-b/app");
+        let mut sessions = vec![
+            PastSession {
+                agent: CLIAgent::Claude,
+                id: "no-cwd".into(),
+                cwd: None,
+                title: "Ignored".into(),
+                branch: None,
+                updated: 99_999,
+            },
+            PastSession {
+                agent: CLIAgent::Codex,
+                id: "hidden-id".into(),
+                cwd: Some(dir_alpha.clone()),
+                title: "Hidden".into(),
+                branch: None,
+                updated: 5_000,
+            },
+            PastSession {
+                agent: CLIAgent::Codex,
+                id: "active-id".into(),
+                cwd: Some(dir_alpha.clone()),
+                title: "Currently open".into(),
+                branch: None,
+                updated: 5_000,
+            },
+            PastSession {
+                agent: CLIAgent::Antigravity,
+                id: "beta-1".into(),
+                cwd: Some(dir_beta.clone()),
+                title: "Beta oldest kept".into(),
+                branch: None,
+                updated: 2_000,
+            },
+        ];
+        for i in 0..12u64 {
+            sessions.push(PastSession {
+                agent: CLIAgent::Codex,
+                id: format!("alpha-{i}"),
+                cwd: Some(dir_alpha.clone()),
+                title: format!("Alpha {i}"),
+                branch: None,
+                updated: 1_000 + i,
+            });
+        }
+        // Duplicate `(agent, id)` should only appear once.
+        sessions.push(PastSession {
+            agent: CLIAgent::Codex,
+            id: "alpha-11".into(),
+            cwd: Some(dir_alpha.clone()),
+            title: "Alpha 11 dup".into(),
+            branch: None,
+            updated: 1_011,
+        });
+
+        let active: HashSet<String> = [session_key(CLIAgent::Codex, "active-id")].into();
+        let hidden: std::collections::BTreeSet<String> =
+            [session_key(CLIAgent::Codex, "hidden-id")].into();
+
+        let groups = build_recent_task_groups(&sessions, &active, &hidden, "");
+        assert_eq!(groups.len(), 2);
+        // `dir_beta` has updated=2000 > `dir_alpha` max updated=1011.
+        assert_eq!(groups[0].dir, dir_beta);
+        assert_eq!(groups[1].dir, dir_alpha);
+        assert_ne!(
+            groups[0].label, groups[1].label,
+            "duplicate basenames should be disambiguated"
+        );
+        assert_eq!(groups[1].sessions.len(), RECENT_TASKS_PER_PROJECT);
+        assert_eq!(groups[1].sessions[0].id, "alpha-11");
+        assert_eq!(groups[1].sessions[9].id, "alpha-2");
+    }
+
+    #[test]
+    fn build_recent_task_groups_filters_by_project_or_session_or_agent() {
+        use crate::core::cli_agent::CLIAgent;
+
+        let dir_tty = PathBuf::from("/work/tty7");
+        let dir_kero = PathBuf::from("/work/kero");
+        let sessions = vec![
+            PastSession {
+                agent: CLIAgent::Codex,
+                id: "t1".into(),
+                cwd: Some(dir_tty.clone()),
+                title: "Fix sidebar gap".into(),
+                branch: None,
+                updated: 300,
+            },
+            PastSession {
+                agent: CLIAgent::Claude,
+                id: "t2".into(),
+                cwd: Some(dir_tty.clone()),
+                title: "Refactor parser".into(),
+                branch: None,
+                updated: 200,
+            },
+            PastSession {
+                agent: CLIAgent::Antigravity,
+                id: "k1".into(),
+                cwd: Some(dir_kero.clone()),
+                title: "Fix keybinding".into(),
+                branch: None,
+                updated: 100,
+            },
+        ];
+
+        let empty_active = HashSet::new();
+        let empty_hidden = std::collections::BTreeSet::new();
+        // Project name match keeps every session under that directory.
+        let by_proj = build_recent_task_groups(&sessions, &empty_active, &empty_hidden, "tty7");
+        assert_eq!(by_proj.len(), 1);
+        assert_eq!(by_proj[0].sessions.len(), 2);
+
+        // Session title match selects across directories.
+        let by_title = build_recent_task_groups(&sessions, &empty_active, &empty_hidden, "fix");
+        assert_eq!(by_title.len(), 2);
+        assert_eq!(by_title[0].sessions.len(), 1);
+        assert_eq!(by_title[0].sessions[0].id, "t1");
+        assert_eq!(by_title[1].sessions[0].id, "k1");
+
+        // Agent name match filters accordingly.
+        let by_agent =
+            build_recent_task_groups(&sessions, &empty_active, &empty_hidden, "antigravity");
+        assert_eq!(by_agent.len(), 1);
+        assert_eq!(by_agent[0].dir, dir_kero);
+
+        assert!(
+            build_recent_task_groups(&sessions, &empty_active, &empty_hidden, "no-match")
+                .is_empty()
+        );
     }
 }

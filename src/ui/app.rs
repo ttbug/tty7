@@ -1239,6 +1239,7 @@ pub struct Tty7App {
     /// them. Adopted from every pull and every `GroupsChanged`, and pushed
     /// back as one `WorkspaceSetGroups` whenever this window edits it.
     pub(crate) sidebar_groups: crate::core::group_key::WorkspaceGroups,
+    pub(crate) sidebar_recent: crate::ui::tab_sidebar::SidebarRecentState,
     /// Where the active tab's panes were last drawn, which is the frame of
     /// reference a drag's landing is worked out in.
     pub(crate) pane_area: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1919,6 +1920,7 @@ impl Tty7App {
             sidebar_group_slots: Rc::new(RefCell::new(Vec::new())),
             sidebar_divider: Rc::new(Cell::new(None)),
             sidebar_groups: Default::default(),
+            sidebar_recent: Default::default(),
             pane_area: Rc::new(Cell::new(None)),
             sidebar_search,
             _sidebar_search_sub: sidebar_search_sub,
@@ -5945,6 +5947,7 @@ impl Tty7App {
                 kill_pane_off_thread(unsent.route.clone(), pane, cx);
             }
         }
+        self.sidebar_recent.last_fetched = None;
         cx.notify();
         self.offer_worktree_cleanup(worktree_cwd, cx);
     }
@@ -9769,6 +9772,9 @@ impl Render for Tty7App {
         // two spellings of "is the rail up" is one more than the layout can
         // afford to have disagree.
         let rail = self.sidebar_open(cx);
+        if rail {
+            self.maybe_refresh_sidebar_recent(cx);
+        }
         // A hover flag is only written by its sheet, and only on a change of
         // state it saw. A sheet that is not in the tree sees none: the rail
         // hidden by its own tile with the pointer on it, or the switch turned
@@ -15202,7 +15208,7 @@ static LAST_SESSIONS: std::sync::LazyLock<
     >,
 > = std::sync::LazyLock::new(Default::default);
 
-fn last_sessions(
+pub(crate) fn last_sessions(
     host: crate::ui::host_ops::HostId,
 ) -> Vec<crate::core::agent_history::PastSession> {
     LAST_SESSIONS
@@ -15213,7 +15219,7 @@ fn last_sessions(
         .unwrap_or_default()
 }
 
-fn remember_sessions(
+pub(crate) fn remember_sessions(
     host: crate::ui::host_ops::HostId,
     found: Vec<crate::core::agent_history::PastSession>,
 ) {
