@@ -2568,7 +2568,14 @@ impl Tty7App {
                                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.activate(ix, window, cx);
-                                    this.toggle_diff_overlay(host, cwd.clone(), window, cx);
+                                    if has_diff {
+                                        this.toggle_diff_overlay(host, cwd.clone(), window, cx);
+                                    } else {
+                                        this.set_right_panel_tab(
+                                            crate::core::config::RightPanelTab::Files,
+                                            cx,
+                                        );
+                                    }
                                 }),
                             )
                     })

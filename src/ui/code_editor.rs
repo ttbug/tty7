@@ -890,7 +890,7 @@ impl Tty7App {
     }
 
     /// The buffer in front of the active tab's editor.
-    fn active_buffer(&self) -> Option<&OpenFile> {
+    pub(crate) fn active_buffer(&self) -> Option<&OpenFile> {
         self.buffer(self.tab_code()?.active_id()?)
     }
 

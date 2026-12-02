@@ -141,6 +141,33 @@ impl Tty7App {
         self.open_diff_overlay(host, cwd, DiffSource::Head, focus, window, cx)
     }
 
+    pub(crate) fn open_diff_file_in_editor(
+        &mut self,
+        rel_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((host_id, root)) = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.diff_overlay.as_ref())
+            .map(|o| {
+                let root = match &o.load {
+                    DiffLoad::Ready(snap) => snap.root.clone(),
+                    _ => o.cwd.clone(),
+                };
+                (o.host_id, root)
+            })
+        else {
+            return;
+        };
+        let abs = root.join(rel_path);
+        match crate::ui::host_registry::HostRegistry::get(cx, host_id) {
+            Some(host) => self.editor_open_on_host(host, &abs, window, cx),
+            None => self.open_file_in_editor(&abs, window, cx),
+        }
+    }
+
     pub(crate) fn open_diff_overlay(
         &mut self,
         host: crate::ui::host_ops::HostId,
@@ -1742,6 +1769,32 @@ fn diff_file_header(
                 .child(format!("−{}", head.removed)),
         );
     }
+    if head.status != FileStatus::Deleted {
+        let open_path = head.path.clone();
+        let open_app = app.clone();
+        header = header.child(
+            crate::ui::tab_strip::chrome_tile_sized(
+                Button::new(("diff-file-open", head.index))
+                    .icon(Icon::empty().path("icons/file.svg")),
+                crate::ui::app::TILE_SIZE_XS,
+                crate::ui::app::TILE_GLYPH_XS,
+                false,
+                cx,
+            )
+            .rounded(px(4.))
+            .tooltip(t(L10nKey::FileTreeContextOpen))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let open_path = open_path.clone();
+                open_app
+                    .update(cx, |this, cx| {
+                        this.open_diff_file_in_editor(&open_path, window, cx);
+                    })
+                    .ok();
+            }),
+        );
+    }
     header.into_any_element()
 }
 
@@ -1774,15 +1827,7 @@ fn diff_untracked_row(
         .on_click(move |_, window, cx| {
             let for_focus = for_focus.clone();
             app.update(cx, |this, cx| {
-                let Some((host, cwd, source)) = this
-                    .tabs
-                    .get(this.active)
-                    .and_then(|t| t.diff_overlay.as_ref())
-                    .map(|o| (o.host_id, o.cwd.clone(), o.source.clone()))
-                else {
-                    return;
-                };
-                this.open_diff_overlay(host, cwd, source, Some(for_focus), window, cx);
+                this.open_diff_file_in_editor(&for_focus, window, cx);
             })
             .ok();
         })
@@ -4141,5 +4186,65 @@ mod selection_gpui_tests {
                 "the list keeps the reader's choice for when they go back"
             );
         });
+    }
+
+    #[gpui::test]
+    fn opening_diff_file_uses_builtin_markdown_reader(cx: &mut TestAppContext) {
+        let root =
+            std::env::temp_dir().join(format!("tty7-diff-open-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let md_path = root.join("notes.md");
+        std::fs::write(&md_path, "# Title\n\nhello\n").unwrap();
+
+        let (app, mut vcx) = window(cx);
+        vcx.update(|_, cx| {
+            let mut cfg = cx.global::<Config>().clone();
+            cfg.editor_markdown_preview = true;
+            cx.set_global(cfg);
+        });
+        app.update_in(&mut vcx, |this, window, cx| {
+            let overlay = this.tabs[0].diff_overlay.as_mut().unwrap();
+            overlay.cwd = root.clone();
+            overlay.load = DiffLoad::Ready(Arc::new(DiffSnapshot {
+                root: root.clone(),
+                untracked: vec!["notes.md".to_string()],
+                ..Default::default()
+            }));
+            this.open_diff_file_in_editor("notes.md", window, cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            vcx.background_executor.run_until_parked();
+            let ready = app.update(&mut vcx, |this, _| {
+                this.tabs[0]
+                    .code
+                    .as_ref()
+                    .is_some_and(|c| c.visible && c.active_id().is_some())
+            });
+            if ready {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for builtin reader to load notes.md"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        app.update(&mut vcx, |this, cx| {
+            let tab = &this.tabs[0];
+            assert_eq!(tab.overlay_top, crate::ui::app::OverlayTop::Code);
+            let code = tab.code.as_ref().expect("code panel should open");
+            assert!(code.visible, "builtin reader should become visible");
+            let _id = code.active_id().expect("notes.md should be active buffer");
+            let buf = this.active_buffer().expect("buffer should be loaded");
+            assert!(
+                buf.preview,
+                "markdown file should open in preview mode when editor_markdown_preview is on"
+            );
+            assert_eq!(buf.input.read(cx).text().to_string(), "# Title\n\nhello\n");
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

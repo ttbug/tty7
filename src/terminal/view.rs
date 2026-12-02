@@ -7144,6 +7144,23 @@ impl TerminalView {
         };
         let (text, points, click_idx) = match line {
             GridLink::Hyperlink(uri, runs) => {
+                if include_files && self.cwd_is_on_host() {
+                    let style = self.link_roots(cx).style;
+                    let local = self.host_id.is_local();
+                    self.link_probes.retarget(self.host_id);
+                    let target = {
+                        let probes = &mut self.link_probes;
+                        let mut probe = |path: &std::path::Path, require_file: bool| match local {
+                            true => super::search::local_probe(path, require_file),
+                            false => probes.probe(path, require_file),
+                        };
+                        super::search::resolve_file_url(&uri, style, &mut probe)
+                    };
+                    self.flush_link_probes(cx);
+                    if let Some(target) = target {
+                        return LinkAt::Found(target, runs);
+                    }
+                }
                 return LinkAt::Found(LinkTarget::Url(uri), runs);
             }
             GridLink::Text(text, points, click_idx) => (text, points, click_idx),

@@ -978,11 +978,12 @@ pub(super) fn link_at(
     probe: &mut dyn FnMut(&Path, bool) -> Probe,
 ) -> Option<LinkMatch> {
     if let Some((start, end, url)) = url_span_at(text, col) {
-        return Some(LinkMatch {
-            start,
-            end,
-            target: LinkTarget::Url(url),
-        });
+        let target = if include_files {
+            resolve_file_url(&url, roots.style, probe).unwrap_or(LinkTarget::Url(url))
+        } else {
+            LinkTarget::Url(url)
+        };
+        return Some(LinkMatch { start, end, target });
     }
     if !include_files {
         return None;
@@ -1011,6 +1012,123 @@ pub(super) fn link_at(
         });
     }
     None
+}
+
+pub(super) fn resolve_file_url(
+    uri: &str,
+    style: PathStyle,
+    probe: &mut dyn FnMut(&Path, bool) -> Probe,
+) -> Option<LinkTarget> {
+    let (path, line, column) = parse_file_url(uri, style)?;
+    match probe(&path, false) {
+        Probe::Hit { is_dir } => {
+            return Some(LinkTarget::File {
+                path,
+                line: if is_dir { None } else { line },
+                column: if is_dir { None } else { column },
+                is_dir,
+            });
+        }
+        Probe::Miss | Probe::Unknown => {
+            if line.is_none()
+                && let Some((base, l, c)) = split_trailing_line_col(&path)
+            {
+                match probe(&base, false) {
+                    Probe::Hit { is_dir } => {
+                        return Some(LinkTarget::File {
+                            path: base,
+                            line: if is_dir { None } else { Some(l) },
+                            column: if is_dir { None } else { c },
+                            is_dir,
+                        });
+                    }
+                    Probe::Unknown => {
+                        return Some(LinkTarget::File {
+                            path: base,
+                            line: Some(l),
+                            column: c,
+                            is_dir: false,
+                        });
+                    }
+                    Probe::Miss => {}
+                }
+            }
+        }
+    }
+    Some(LinkTarget::File {
+        path,
+        line,
+        column,
+        is_dir: false,
+    })
+}
+
+pub(super) fn parse_file_url(
+    uri: &str,
+    style: PathStyle,
+) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+    let url = url::Url::parse(uri).ok()?;
+    if url.scheme() != "file" {
+        return None;
+    }
+    let (line, column) = url
+        .fragment()
+        .and_then(parse_fragment_location)
+        .map_or((None, None), |(l, c)| (Some(l), c));
+    let path = match url.to_file_path() {
+        Ok(path) => path,
+        Err(()) if style == PathStyle::Posix && url.path().starts_with('/') => {
+            let decoded = percent_encoding::percent_decode_str(url.path())
+                .decode_utf8()
+                .ok()?;
+            if decoded.is_empty() || decoded.contains('\0') {
+                return None;
+            }
+            PathBuf::from(decoded.as_ref())
+        }
+        Err(()) => return None,
+    };
+    Some((path, line, column))
+}
+
+fn parse_fragment_location(fragment: &str) -> Option<(u32, Option<u32>)> {
+    let s = fragment.strip_prefix(['L', 'l']).unwrap_or(fragment);
+    let head = s.split('-').next()?;
+    if let Some((line_str, col_str)) = head.split_once([':', 'C', 'c']) {
+        let line: u32 = line_str.parse().ok()?;
+        let col: u32 = col_str.parse().ok()?;
+        (line >= 1 && col >= 1).then_some((line, Some(col)))
+    } else {
+        let line: u32 = head.parse().ok()?;
+        (line >= 1).then_some((line, None))
+    }
+}
+
+fn split_trailing_line_col(path: &Path) -> Option<(PathBuf, u32, Option<u32>)> {
+    let raw = path.to_str()?;
+    let tail_start = raw.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let tail = &raw[tail_start..];
+    let (prefix_tail, first_num) = tail.rsplit_once(':')?;
+    let first: u32 = first_num.parse().ok()?;
+    if first == 0 || prefix_tail.is_empty() {
+        return None;
+    }
+    if let Some((base_tail, line_str)) = prefix_tail.rsplit_once(':')
+        && !base_tail.is_empty()
+        && let Ok(line) = line_str.parse::<u32>()
+        && line >= 1
+    {
+        return Some((
+            PathBuf::from(&raw[..tail_start + base_tail.len()]),
+            line,
+            Some(first),
+        ));
+    }
+    Some((
+        PathBuf::from(&raw[..tail_start + prefix_tail.len()]),
+        first,
+        None,
+    ))
 }
 
 /// The first of `candidate`'s possible paths that something answers for.
@@ -3290,5 +3408,114 @@ mod tests {
             let spaced: Vec<_> = asked.iter().filter(|p| p.contains(' ')).collect();
             assert_eq!(spaced.len(), 1, "{needle:?} asked {asked:?}");
         }
+    }
+
+    #[test]
+    fn file_urls_resolve_to_editor_targets_with_locations_and_decoding() {
+        let mut probe_hit = |path: &Path, _: bool| {
+            let s = path.to_string_lossy();
+            if s.ends_with("/docs") {
+                Probe::Hit { is_dir: true }
+            } else if s.contains(':') {
+                Probe::Miss
+            } else {
+                Probe::Hit { is_dir: false }
+            }
+        };
+
+        assert_eq!(
+            resolve_file_url(
+                "file:///Users/me/README.md",
+                PathStyle::Posix,
+                &mut probe_hit
+            ),
+            Some(LinkTarget::File {
+                path: PathBuf::from("/Users/me/README.md"),
+                line: None,
+                column: None,
+                is_dir: false,
+            })
+        );
+
+        assert_eq!(
+            resolve_file_url(
+                "file://localhost/Users/me/my%20doc%20%E4%B8%AD%E6%96%87.md#L42C5",
+                PathStyle::Posix,
+                &mut probe_hit,
+            ),
+            Some(LinkTarget::File {
+                path: PathBuf::from("/Users/me/my doc 中文.md"),
+                line: Some(42),
+                column: Some(5),
+                is_dir: false,
+            })
+        );
+
+        assert_eq!(
+            resolve_file_url(
+                "file://MyMac.local/Users/me/src/main.rs#L10-L20",
+                PathStyle::Posix,
+                &mut probe_hit,
+            ),
+            Some(LinkTarget::File {
+                path: PathBuf::from("/Users/me/src/main.rs"),
+                line: Some(10),
+                column: None,
+                is_dir: false,
+            })
+        );
+
+        assert_eq!(
+            resolve_file_url(
+                "file:///Users/me/src/lib.rs:18:3",
+                PathStyle::Posix,
+                &mut probe_hit,
+            ),
+            Some(LinkTarget::File {
+                path: PathBuf::from("/Users/me/src/lib.rs"),
+                line: Some(18),
+                column: Some(3),
+                is_dir: false,
+            })
+        );
+
+        assert_eq!(
+            resolve_file_url("file:///Users/me/docs#L9", PathStyle::Posix, &mut probe_hit),
+            Some(LinkTarget::File {
+                path: PathBuf::from("/Users/me/docs"),
+                line: None,
+                column: None,
+                is_dir: true,
+            })
+        );
+
+        let roots = posix_roots();
+        assert_eq!(
+            link_at(
+                "see file:///Users/me/README.md#12:4 here",
+                8,
+                &roots,
+                true,
+                &mut probe_hit
+            )
+            .map(|m| m.target),
+            Some(LinkTarget::File {
+                path: PathBuf::from("/Users/me/README.md"),
+                line: Some(12),
+                column: Some(4),
+                is_dir: false,
+            })
+        );
+        assert_eq!(
+            link_at(
+                "see https://example.com here",
+                8,
+                &roots,
+                true,
+                &mut probe_hit
+            )
+            .map(|m| m.target),
+            Some(LinkTarget::Url("https://example.com".to_string()))
+        );
     }
 }

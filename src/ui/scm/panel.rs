@@ -1894,6 +1894,14 @@ impl Tty7App {
                 let repo = repo.clone();
                 let path = path.clone();
                 cx.listener(move |this, _, window, cx| {
+                    if group == ScmGroup::Untracked {
+                        let abs = repo.root.join(&path);
+                        match crate::ui::host_registry::HostRegistry::get(cx, repo.host) {
+                            Some(host) => this.editor_open_on_host(host, &abs, window, cx),
+                            None => this.open_file_in_editor(&abs, window, cx),
+                        }
+                        return;
+                    }
                     this.open_diff_overlay(
                         repo.host,
                         repo.root.clone(),
