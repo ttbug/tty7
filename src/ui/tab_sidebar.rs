@@ -75,6 +75,8 @@ const META_REM: f32 = 11. / 16.;
 /// The rail's side inset, for its header tiles, controls and rows alike.
 const RAIL_INSET: f32 = 10.;
 const TREE_PULSE_LENGTH: f32 = 64.;
+const TREE_ARRIVAL_LEAD_IN: f32 = 8.;
+const TREE_ARRIVAL_DECAY: f32 = 36.;
 
 /// One clock per window, armed only by a visible working branch during paint.
 /// Unlike a repeating animation, this stops when the sidebar is hidden or folded.
@@ -173,6 +175,13 @@ pub(crate) fn working_matrix_spinner(
             .size_full(),
         )
         .into_any_element()
+}
+
+#[derive(Clone, Copy)]
+struct TreeBranchItem {
+    branch: TreeBranch,
+    status: Option<crate::core::cli_agent::AgentStatus>,
+    agent: Option<crate::core::cli_agent::CLIAgent>,
 }
 
 #[derive(Clone, Copy)]
@@ -434,8 +443,79 @@ fn active_row_tint(accent: gpui::Hsla, fg: gpui::Hsla) -> gpui::Hsla {
     accent.blend(fg.opacity(0.24))
 }
 
+/// Resolve the avatar glow RGB color for a sidebar pulse from the Agent Wheel palette,
+/// falling back to Antigravity's color for agents not listed on the wheel.
+fn sidebar_pulse_avatar_glow_rgb(agent: Option<crate::core::cli_agent::CLIAgent>) -> u32 {
+    let target = match agent {
+        Some(agent) => crate::ui::agent_wheel::AgentWheelTarget::Agent(agent),
+        None => crate::ui::agent_wheel::AgentWheelTarget::Shell,
+    };
+    crate::ui::agent_wheel::item_glow_rgb(target)
+}
+
+fn tree_arrival_strength(head: f32, branch_length: f32) -> f32 {
+    let offset = head - branch_length;
+    if offset < 0. {
+        (1. + offset / TREE_ARRIVAL_LEAD_IN).clamp(0., 1.)
+    } else {
+        (1. - offset / TREE_ARRIVAL_DECAY).clamp(0., 1.)
+    }
+}
+
+/// Paint concentric glow rings and a subtle interior sheen over the circular avatar
+/// container when the sidebar pulse arrives at `tip`.
+fn paint_avatar_pulse_glow(
+    window: &mut Window,
+    tip: gpui::Point<Pixels>,
+    arrival: f32,
+    glow: gpui::Hsla,
+) {
+    if arrival <= 0. {
+        return;
+    }
+    let r = row_metrics::AVATAR_BOX * 0.5;
+    let center = gpui::point(tip.x + px(r), tip.y);
+    let circle_bounds = |rad: f32| {
+        Bounds::new(
+            center - gpui::point(px(rad), px(rad)),
+            gpui::size(px(rad * 2.), px(rad * 2.)),
+        )
+    };
+    let clear = gpui::transparent_black();
+
+    let outer_r = r + 3.5 + 1.5 * arrival;
+    window.paint_quad(gpui::quad(
+        circle_bounds(outer_r),
+        gpui::Corners::all(px(outer_r)),
+        clear,
+        gpui::Edges::all(px(4.5 + 1.5 * arrival)),
+        glow.opacity(0.14 * arrival),
+        gpui::BorderStyle::Solid,
+    ));
+
+    let mid_r = r + 1.5 + 0.5 * arrival;
+    window.paint_quad(gpui::quad(
+        circle_bounds(mid_r),
+        gpui::Corners::all(px(mid_r)),
+        clear,
+        gpui::Edges::all(px(3.0)),
+        glow.opacity(0.32 * arrival),
+        gpui::BorderStyle::Solid,
+    ));
+
+    window.paint_quad(gpui::quad(
+        circle_bounds(r),
+        gpui::Corners::all(px(r)),
+        glow.opacity(0.20 * arrival),
+        gpui::Edges::all(px(1.5 + 0.5 * arrival)),
+        glow.blend(gpui::white().opacity(0.45 * arrival))
+            .opacity(0.92 * arrival),
+        gpui::BorderStyle::Solid,
+    ));
+}
+
 fn paint_sidebar_tree(
-    branches: &[(TreeBranch, Option<crate::core::cli_agent::AgentStatus>)],
+    branches: &[TreeBranchItem],
     base: gpui::Hsla,
     working: gpui::Hsla,
     waiting: gpui::Hsla,
@@ -444,14 +524,14 @@ fn paint_sidebar_tree(
     cx: &mut gpui::App,
 ) {
     use crate::core::cli_agent::AgentStatus;
-    let Some((last, _)) = branches.last() else {
+    let Some(last) = branches.last().map(|item| item.branch) else {
         return;
     };
     let mut path = gpui::PathBuilder::stroke(px(1.));
     path.move_to(gpui::point(px(last.x), px(last.root_y)));
     path.line_to(last.point(last.vertical()));
-    for (branch, _) in branches {
-        branch.elbow(&mut path);
+    for item in branches {
+        item.branch.elbow(&mut path);
     }
     tree_stroke(window, path, base);
 
@@ -461,8 +541,8 @@ fn paint_sidebar_tree(
         (AgentStatus::Waiting, waiting),
         (AgentStatus::Working, working),
     ] {
-        let mut active = branches.iter().filter(|(_, s)| *s == Some(status));
-        let Some((last, _)) = active.next_back() else {
+        let mut active = branches.iter().filter(|item| item.status == Some(status));
+        let Some(last) = active.next_back().map(|item| item.branch) else {
             continue;
         };
         let layers = if status == AgentStatus::Working {
@@ -474,9 +554,9 @@ fn paint_sidebar_tree(
             let mut path = gpui::PathBuilder::stroke(px(width));
             path.move_to(gpui::point(px(last.x), px(last.root_y)));
             path.line_to(last.point(last.vertical()));
-            for (branch, s) in branches {
-                if *s == Some(status) {
-                    branch.elbow(&mut path);
+            for item in branches {
+                if item.status == Some(status) {
+                    item.branch.elbow(&mut path);
                 }
             }
             tree_stroke(window, path, ink.opacity(alpha));
@@ -486,41 +566,41 @@ fn paint_sidebar_tree(
     let mask = window.content_mask().bounds;
     let visible_working = branches
         .iter()
-        .any(|(branch, status)| *status == Some(AgentStatus::Working) && branch.visible(mask));
+        .any(|item| item.status == Some(AgentStatus::Working) && item.branch.visible(mask));
     if !visible_working || !window.is_window_active() {
         return;
     }
-    let Some((longest, _)) = branches
+    let Some(longest) = branches
         .iter()
         .rev()
-        .find(|(_, s)| *s == Some(AgentStatus::Working))
+        .find(|item| item.status == Some(AgentStatus::Working))
+        .map(|item| item.branch)
     else {
         return;
     };
     let head = phase * (longest.length() + TREE_PULSE_LENGTH);
-    tree_light(window, *longest, 0. ..longest.vertical(), head, working);
-    for (branch, status) in branches {
-        if *status == Some(AgentStatus::Working) {
+    tree_light(window, longest, 0. ..longest.vertical(), head, working);
+    for item in branches {
+        let branch = item.branch;
+        if item.status == Some(AgentStatus::Working) {
             tree_light(
                 window,
-                *branch,
+                branch,
                 branch.vertical()..branch.length(),
                 head,
                 working,
             );
             if branch.visible(mask) {
-                let offset = head - branch.length();
-                let arrival = if offset < 0. {
-                    (1. + offset / 8.).clamp(0., 1.)
-                } else {
-                    (1. - offset / 24.).clamp(0., 1.)
-                };
+                let arrival = tree_arrival_strength(head, branch.length());
+                let glow: gpui::Hsla = gpui::rgb(sidebar_pulse_avatar_glow_rgb(item.agent)).into();
+                paint_avatar_pulse_glow(window, branch.tip, arrival, glow);
+                let tip_ink = working.blend(glow.opacity(arrival));
                 for (radius, color) in [
-                    (3. + 2. * arrival, working.opacity(0.18 * arrival)),
-                    (2. + arrival, working.opacity(0.35 * arrival)),
+                    (3. + 2. * arrival, tip_ink.opacity(0.18 * arrival)),
+                    (2. + arrival, tip_ink.opacity(0.35 * arrival)),
                     (
                         1.2 + 0.6 * arrival,
-                        working
+                        tip_ink
                             .blend(gpui::white().opacity(0.45 * arrival))
                             .opacity(0.35 + 0.65 * arrival),
                     ),
@@ -1284,6 +1364,13 @@ impl Tty7App {
                 .map(|&i| {
                     let tab = &self.tabs[i];
                     (!tab.is_asleep()).then(|| tab.agent_status(cx)).flatten()
+                })
+                .collect();
+            let tree_agents: Vec<_> = visible
+                .iter()
+                .map(|&i| {
+                    let tab = &self.tabs[i];
+                    tab.agent(cx).or_else(|| tab.asleep_agent())
                 })
                 .collect();
             let row_slots: Rc<RefCell<Vec<Bounds<Pixels>>>> =
@@ -2891,7 +2978,8 @@ impl Tty7App {
                                         .iter()
                                         .enumerate()
                                         .zip(tree_statuses.iter().copied())
-                                        .filter(|((slot, row), _)| {
+                                        .zip(tree_agents.iter().copied())
+                                        .filter(|(((slot, row), _), _)| {
                                             row.size.height > px(0.)
                                                 && review_parent_slots
                                                     .get(*slot)
@@ -2899,12 +2987,15 @@ impl Tty7App {
                                                     .flatten()
                                                     .is_none()
                                         })
-                                        .map(|((_, row), status)| {
-                                            (TreeBranch::for_row(*row, root_y, scale), status)
+                                        .map(|(((_, row), status), agent)| TreeBranchItem {
+                                            branch: TreeBranch::for_row(*row, root_y, scale),
+                                            status,
+                                            agent,
                                         })
                                         .collect();
-                                    branches
-                                        .sort_by(|a, b| a.0.tip.y.partial_cmp(&b.0.tip.y).unwrap());
+                                    branches.sort_by(|a, b| {
+                                        a.branch.tip.y.partial_cmp(&b.branch.tip.y).unwrap()
+                                    });
                                     paint_sidebar_tree(
                                         &branches, tree_ink, working, waiting, &pulse, window, cx,
                                     );
@@ -5391,7 +5482,13 @@ mod fold_tests {
                                 Some(gpui::ContentMask { bounds }),
                                 |window| {
                                     paint_sidebar_tree(
-                                        &[(branch, status)],
+                                        &[TreeBranchItem {
+                                            branch,
+                                            status,
+                                            agent: Some(
+                                                crate::core::cli_agent::CLIAgent::Antigravity,
+                                            ),
+                                        }],
                                         gpui::rgb(0x555555).into(),
                                         gpui::rgb(0x55ccdd).into(),
                                         gpui::rgb(0xddaa55).into(),
@@ -5441,6 +5538,140 @@ mod fold_tests {
         vcx.deactivate_window();
         draw(&mut vcx, Some(AgentStatus::Working), 50.);
         assert!(!pulse.pending.get(), "an inactive window stays still");
+    }
+
+    #[test]
+    fn sidebar_pulse_avatar_glow_matches_wheel_and_falls_back_to_antigravity() {
+        use crate::core::cli_agent::CLIAgent;
+        use crate::ui::agent_wheel::{AgentWheelTarget, item_glow_rgb};
+
+        for agent in [
+            CLIAgent::Antigravity,
+            CLIAgent::Codex,
+            CLIAgent::Claude,
+            CLIAgent::OpenCode,
+            CLIAgent::Pi,
+        ] {
+            assert_eq!(
+                sidebar_pulse_avatar_glow_rgb(Some(agent)),
+                item_glow_rgb(AgentWheelTarget::Agent(agent)),
+                "wheel agent {agent:?} should reuse its wheel glow color"
+            );
+        }
+
+        let antigravity_rgb = item_glow_rgb(AgentWheelTarget::Agent(CLIAgent::Antigravity));
+        assert_eq!(antigravity_rgb, 0x38BDF8);
+        for agent in [
+            CLIAgent::Gemini,
+            CLIAgent::Cursor,
+            CLIAgent::Aider,
+            CLIAgent::Copilot,
+            CLIAgent::Grok,
+            CLIAgent::Kimi,
+            CLIAgent::CommandCode,
+        ] {
+            assert_eq!(
+                sidebar_pulse_avatar_glow_rgb(Some(agent)),
+                antigravity_rgb,
+                "non-wheel agent {agent:?} should default to Antigravity's color"
+            );
+        }
+
+        assert_eq!(
+            sidebar_pulse_avatar_glow_rgb(None),
+            item_glow_rgb(AgentWheelTarget::Shell),
+        );
+    }
+
+    #[test]
+    fn tree_arrival_strength_peaks_at_tip_and_fades_before_cycle_end() {
+        let len = 80.;
+        assert_eq!(
+            tree_arrival_strength(len - TREE_ARRIVAL_LEAD_IN - 2., len),
+            0.
+        );
+        assert_eq!(tree_arrival_strength(len - TREE_ARRIVAL_LEAD_IN, len), 0.);
+        assert_eq!(tree_arrival_strength(len, len), 1.);
+        assert_eq!(tree_arrival_strength(len + TREE_ARRIVAL_DECAY, len), 0.);
+        assert_eq!(tree_arrival_strength(len + TREE_PULSE_LENGTH, len), 0.);
+
+        let mut prev = 0.;
+        for step in 1..=8 {
+            let s = tree_arrival_strength(len - TREE_ARRIVAL_LEAD_IN + step as f32, len);
+            assert!(s > prev && s <= 1., "lead-in should rise monotonically");
+            prev = s;
+        }
+        assert_eq!(prev, 1.);
+
+        let mut prev = 1.;
+        for step in 1..=36 {
+            let s = tree_arrival_strength(len + step as f32, len);
+            assert!(s < prev && s >= 0., "decay should fall monotonically");
+            prev = s;
+        }
+        assert_eq!(prev, 0.);
+    }
+
+    #[gpui::test]
+    fn sidebar_tree_pulse_paints_agent_avatar_glow_across_agents(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent};
+        let (_app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let pulse = Rc::new(SidebarTreePulse::default());
+        let draw_pulse = pulse.clone();
+        vcx.draw(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(px(160.), px(280.)),
+            |_, _| {
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let agents = [
+                            CLIAgent::Claude,
+                            CLIAgent::Codex,
+                            CLIAgent::OpenCode,
+                            CLIAgent::Pi,
+                            CLIAgent::Antigravity,
+                            CLIAgent::Gemini,
+                        ];
+                        let items: Vec<TreeBranchItem> = agents
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, &agent)| TreeBranchItem {
+                                branch: TreeBranch::new(
+                                    10.,
+                                    10.,
+                                    gpui::point(px(30.), px(30. + ix as f32 * 40.)),
+                                ),
+                                status: Some(AgentStatus::Working),
+                                agent: Some(agent),
+                            })
+                            .collect();
+                        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                            paint_sidebar_tree(
+                                &items,
+                                gpui::rgb(0x555555).into(),
+                                gpui::rgb(0x55ccdd).into(),
+                                gpui::rgb(0xddaa55).into(),
+                                &draw_pulse,
+                                window,
+                                cx,
+                            );
+                            for item in &items {
+                                let glow: gpui::Hsla =
+                                    gpui::rgb(sidebar_pulse_avatar_glow_rgb(item.agent)).into();
+                                paint_avatar_pulse_glow(window, item.branch.tip, 1.0, glow);
+                            }
+                        });
+                    },
+                )
+                .w(px(160.))
+                .h(px(280.))
+            },
+        );
+        assert!(
+            pulse.pending.get(),
+            "visible multi-agent working tree should schedule next pulse frame"
+        );
     }
 
     #[gpui::test]
