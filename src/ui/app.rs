@@ -1120,6 +1120,8 @@ pub struct Tty7App {
         crate::ui::review_prompt::PendingReviewPlan,
     >,
     pub(crate) review_seq: u64,
+    pub(crate) agent_wheel: Option<crate::ui::agent_wheel::AgentWheelState>,
+    pub(crate) agent_wheel_gen: u64,
     pub(crate) maximized: Option<Entity<TerminalView>>,
     pub(crate) mod_hint_badges: bool,
     pub(crate) mod_hint_gen: u64,
@@ -1849,6 +1851,8 @@ impl Tty7App {
             review_links,
             pending_review_plans: std::collections::HashMap::new(),
             review_seq: 0,
+            agent_wheel: None,
+            agent_wheel_gen: 0,
             maximized: None,
             mod_hint_badges: false,
             mod_hint_gen: 0,
@@ -10593,6 +10597,9 @@ impl Render for Tty7App {
                     this.child(el)
                 })
                 .when_some(self.render_review_prompt_overlay(cx), |this, el| {
+                    this.child(el)
+                })
+                .when_some(self.render_agent_wheel_overlay(window, cx), |this, el| {
                     this.child(el)
                 })
                 // Same reason, and the ssh prompt has more claim to it than any

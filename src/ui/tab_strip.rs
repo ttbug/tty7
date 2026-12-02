@@ -2920,11 +2920,12 @@ impl Tty7App {
                     }
                 });
 
+                let is_working = !asleep && agent_status == Some(AgentStatus::Working);
                 let status_dot_color: Option<gpui::Hsla> = if asleep {
                     Some(cx.theme().muted_foreground)
                 } else {
                     match agent_status {
-                        Some(AgentStatus::Working) => Some(cx.theme().accent),
+                        Some(AgentStatus::Working) => None,
                         Some(AgentStatus::Waiting) => Some(cx.theme().warning),
                         Some(AgentStatus::Done) => Some(cx.theme().success),
                         _ if agent.is_none() => ssh_dot.map(|rgb| gpui::rgb(rgb).into()),
@@ -3170,6 +3171,13 @@ impl Tty7App {
                     .items_center()
                     .gap(px(6.))
                     .child(icon_box)
+                    .when(is_working, |row| {
+                        row.child(crate::ui::tab_sidebar::working_matrix_spinner(
+                            self.sidebar_tree_pulse.clone(),
+                            cx.theme().accent,
+                            || "titlebar-working-spinner".into(),
+                        ))
+                    })
                     .child(title_el)
                     .when_some(model_chip, |row, chip| row.child(chip))
                     .when_some(effort_chip, |row, chip| row.child(chip))

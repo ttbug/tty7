@@ -110,6 +110,67 @@ impl SidebarTreePulse {
     }
 }
 
+const WORKING_SPINNER_STEP_MS: u128 = 85;
+const WORKING_SPINNER_RING: [(u8, u8); 6] = [(0, 0), (1, 0), (1, 1), (1, 2), (0, 2), (0, 1)];
+
+/// Four consecutive clockwise cells on the 2x3 matrix with trailing-to-leading
+/// opacities. Frame 1 lights `(1,0), (1,1), (1,2), (0,2)`.
+pub(crate) fn working_matrix_cells(elapsed_ms: u128) -> [(u8, u8, f32); 4] {
+    const ALPHAS: [f32; 4] = [0.55, 0.72, 0.88, 1.0];
+    let frame =
+        ((elapsed_ms / WORKING_SPINNER_STEP_MS) % WORKING_SPINNER_RING.len() as u128) as usize;
+    std::array::from_fn(|k| {
+        let (col, row) = WORKING_SPINNER_RING[(frame + k) % WORKING_SPINNER_RING.len()];
+        (col, row, ALPHAS[k])
+    })
+}
+
+/// Animated 2x3 Braille-style pixel-matrix spinner driven on demand by [`SidebarTreePulse`].
+pub(crate) fn working_matrix_spinner(
+    pulse: Rc<SidebarTreePulse>,
+    color: gpui::Hsla,
+    selector: impl Fn() -> String + 'static,
+) -> AnyElement {
+    div()
+        .debug_selector(selector)
+        .w(px(7.))
+        .h(px(11.))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    if bounds.size.height <= px(0.) {
+                        return;
+                    }
+                    let cell = 2.5_f32;
+                    let step = 4.0_f32;
+                    let origin_x =
+                        bounds.left().as_f32() + (bounds.size.width.as_f32() - 6.5) * 0.5;
+                    let origin_y =
+                        bounds.top().as_f32() + (bounds.size.height.as_f32() - 10.5) * 0.5;
+                    let elapsed_ms = pulse.epoch.elapsed().as_millis();
+                    for (col, row, alpha) in working_matrix_cells(elapsed_ms) {
+                        let rect = Bounds::new(
+                            gpui::point(
+                                px(origin_x + col as f32 * step),
+                                px(origin_y + row as f32 * step),
+                            ),
+                            gpui::size(px(cell), px(cell)),
+                        );
+                        window.paint_quad(
+                            gpui::fill(rect, color.opacity(alpha))
+                                .corner_radii(gpui::Corners::all(px(0.5))),
+                        );
+                    }
+                    pulse.request_frame(window, cx);
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 #[derive(Clone, Copy)]
 struct TreeBranch {
     x: f32,
@@ -363,6 +424,10 @@ fn paint_review_links(
         branch.elbow(&mut path);
         tree_stroke(window, path, ink);
     }
+}
+
+fn active_row_tint(accent: gpui::Hsla, fg: gpui::Hsla) -> gpui::Hsla {
+    accent.blend(fg.opacity(0.24))
 }
 
 fn paint_sidebar_tree(
@@ -1405,6 +1470,7 @@ impl Tty7App {
                 let relative_age = agent_since_ms.map(|ms| format_relative_age(ms, now_ms));
                 let row_h = SESSION_ROW_HEIGHT + if git_line.is_some() { 16. } else { 0. };
                 let has_group_header = section.name.is_some();
+                let active_tint = active_row_tint(cx.theme().accent, cx.theme().foreground);
                 let avatar_el = div()
                     .debug_selector(move || format!("sidebar-avatar-box-{i}"))
                     .flex_shrink_0()
@@ -1414,13 +1480,13 @@ impl Tty7App {
                     .items_center()
                     .justify_center()
                     .bg(if is_active {
-                        cx.theme().accent.opacity(0.16)
+                        active_tint.opacity(0.28)
                     } else {
                         cx.theme().muted_foreground.opacity(0.10)
                     })
                     .border_1()
                     .border_color(if is_active {
-                        cx.theme().accent.opacity(0.38)
+                        active_tint.opacity(0.68)
                     } else {
                         cx.theme().sidebar_border.opacity(0.75)
                     })
@@ -1578,7 +1644,10 @@ impl Tty7App {
                                 .when_some(
                                     handoff_node.as_ref().and_then(|node| {
                                         if node.handed_off {
-                                            Some((false, t(L10nKey::HandoffBadgePassed).to_string()))
+                                            Some((
+                                                false,
+                                                t(L10nKey::HandoffBadgePassed).to_string(),
+                                            ))
                                         } else if node.baton_index > 1 {
                                             Some((
                                                 true,
@@ -1592,11 +1661,8 @@ impl Tty7App {
                                         }
                                     }),
                                     |line, (is_baton, badge)| {
-                                        let tone = if is_baton {
-                                            cx.theme().success
-                                        } else {
-                                            muted
-                                        };
+                                        let tone =
+                                            if is_baton { cx.theme().success } else { muted };
                                         line.child(
                                             div()
                                                 .debug_selector(move || {
@@ -1612,7 +1678,11 @@ impl Tty7App {
                                                 } else {
                                                     0.35
                                                 }))
-                                                .bg(tone.opacity(if is_baton { 0.14 } else { 0.08 }))
+                                                .bg(tone.opacity(if is_baton {
+                                                    0.14
+                                                } else {
+                                                    0.08
+                                                }))
                                                 .text_size(px(10.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if is_baton { tone } else { muted })
@@ -1684,7 +1754,11 @@ impl Tty7App {
                                         div()
                                             .flex_shrink_0()
                                             .text_size(px(10.5))
-                                            .text_color(muted.opacity(0.8))
+                                            .text_color(if is_active {
+                                                cx.theme().foreground.opacity(0.75)
+                                            } else {
+                                                muted.opacity(0.8)
+                                            })
                                             .font_features(tabular())
                                             .child(age),
                                     )
@@ -1708,9 +1782,9 @@ impl Tty7App {
                                 crate::ui::tab_strip::agent_status_label(agent_status)
                                     .unwrap_or_else(|| t(L10nKey::SidebarAgentReady))
                             };
-                            let detail_label = agent_model_label.clone().or_else(|| {
-                                agent.map(|a| a.display_name().to_string())
-                            });
+                            let detail_label = agent_model_label
+                                .clone()
+                                .or_else(|| agent.map(|a| a.display_name().to_string()));
                             let show_dot = agent.is_some() || asleep;
                             let mut sub_row = h_flex()
                                 .debug_selector(move || format!("sidebar-session-summary-{i}"))
@@ -1721,41 +1795,53 @@ impl Tty7App {
                                 .text_size(px(meta_size))
                                 .text_color(muted);
                             if show_dot {
-                                let has_custom_dot = !handed_off && status_dot.is_some();
-                                sub_row = sub_row
-                                    .when(!handed_off, |row| row.children(status_dot.take()))
-                                    .when(!has_custom_dot, |row| {
-                                        row.child(
-                                            div().flex_shrink_0().size(px(5.)).rounded_full().bg(
-                                                if asleep || handed_off {
-                                                    muted
-                                                } else {
-                                                    cx.theme().success
-                                                },
-                                            ),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_color(
-                                                if agent_status
-                                                    == Some(
-                                                        crate::core::cli_agent::AgentStatus::Working,
-                                                    )
-                                                {
-                                                    cx.theme().accent
-                                                } else {
-                                                    muted
-                                                },
+                                let is_working = !asleep
+                                    && !handed_off
+                                    && agent_status
+                                        == Some(crate::core::cli_agent::AgentStatus::Working);
+                                if is_working {
+                                    let _ = status_dot.take();
+                                    sub_row = sub_row.child(working_matrix_spinner(
+                                        self.sidebar_tree_pulse.clone(),
+                                        cx.theme().accent,
+                                        move || format!("sidebar-working-spinner-{i}"),
+                                    ));
+                                } else {
+                                    let has_custom_dot = !handed_off && status_dot.is_some();
+                                    sub_row = sub_row
+                                        .when(!handed_off, |row| row.children(status_dot.take()))
+                                        .when(!has_custom_dot, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .size(px(5.))
+                                                    .rounded_full()
+                                                    .bg(if asleep || handed_off {
+                                                        muted
+                                                    } else {
+                                                        cx.theme().success
+                                                    }),
                                             )
-                                            .child(status_label),
-                                    );
+                                        });
+                                }
+                                sub_row = sub_row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(if is_working {
+                                            cx.theme().accent
+                                        } else {
+                                            muted
+                                        })
+                                        .child(status_label),
+                                );
                             }
                             if let Some(detail) = detail_label {
                                 if show_dot {
                                     sub_row = sub_row.child(
-                                        div().flex_shrink_0().text_color(muted.opacity(0.6)).child("·"),
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(muted.opacity(0.6))
+                                            .child("·"),
                                     );
                                 }
                                 sub_row = sub_row.child(
@@ -1833,11 +1919,11 @@ impl Tty7App {
                     .rounded(crate::ui::rounding::ROW_RADIUS)
                     .border_1()
                     .when(is_active, |s| {
-                        s.border_color(cx.theme().accent.opacity(0.32))
+                        s.border_color(active_tint.opacity(0.62))
                             .bg(linear_gradient(
                                 90.,
-                                linear_color_stop(cx.theme().accent.opacity(0.12), 0.),
-                                linear_color_stop(cx.theme().accent.opacity(0.05), 1.),
+                                linear_color_stop(active_tint.opacity(0.26), 0.),
+                                linear_color_stop(active_tint.opacity(0.15), 1.),
                             ))
                             .text_color(gpui::rgb(sf.text_selected))
                     })
@@ -2121,6 +2207,8 @@ impl Tty7App {
                     .gap(px(2.))
                     .when(show_add, |bar| {
                         let key = group_key.clone().expect("show_add requires group key");
+                        let group_title = name.clone();
+                        let target_ink = cx.theme().muted_foreground.opacity(0.85);
                         bar.child(
                             div()
                                 .id(("sidebar-group-add", group_ix))
@@ -2142,27 +2230,47 @@ impl Tty7App {
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
-                                        this.new_tab_in_group(key.clone(), window, cx);
+                                        this.open_agent_wheel(
+                                            key.clone(),
+                                            group_title.clone(),
+                                            ev.position,
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 )
                                 .child(
                                     div()
-                                        .size(px(20.))
-                                        .rounded_full()
+                                        .size(px(21.))
+                                        .rounded(px(6.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .bg(cx.theme().muted_foreground.opacity(0.05))
+                                        .bg(cx.theme().muted_foreground.opacity(0.06))
                                         .border_1()
-                                        .border_color(divider.opacity(0.55))
-                                        .text_color(cx.theme().muted_foreground)
+                                        .border_color(divider.opacity(0.65))
                                         .hover(|s| {
-                                            s.bg(cx.theme().muted_foreground.opacity(0.18))
-                                                .text_color(cx.theme().foreground)
+                                            s.bg(cx.theme().muted_foreground.opacity(0.16))
+                                                .border_color(cx.theme().foreground.opacity(0.28))
                                         })
-                                        .child(Icon::empty().path("icons/plus.svg").size(px(11.))),
+                                        .child(
+                                            div()
+                                                .size(px(12.))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(target_ink)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .size(px(4.))
+                                                        .rounded_full()
+                                                        .bg(target_ink),
+                                                ),
+                                        ),
                                 ),
                         )
                     })
@@ -4589,6 +4697,144 @@ mod fold_tests {
     }
 
     #[gpui::test]
+    fn sidebar_group_add_opens_agent_wheel_and_rotates_selection(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let alpha = GroupKey::Auto(AutoKey::Repo(PathBuf::from("/w/alpha")));
+        app.update(&mut vcx, |app, cx| {
+            *app.tabs[0].auto_group.borrow_mut() = alpha.auto().cloned();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let add_btn = vcx.debug_bounds("sidebar-group-add-0").unwrap();
+        vcx.simulate_mouse_down(add_btn.center(), MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(add_btn.center(), MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        assert!(vcx.debug_bounds("agent-wheel-overlay").is_some());
+        assert!(vcx.debug_bounds("agent-wheel-hub").is_some());
+        for selector in [
+            "agent-wheel-node-0",
+            "agent-wheel-node-1",
+            "agent-wheel-node-2",
+            "agent-wheel-node-3",
+            "agent-wheel-node-4",
+            "agent-wheel-node-5",
+        ] {
+            let bounds = vcx
+                .debug_bounds(selector)
+                .expect("each wheel node should render");
+            assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+        }
+
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.agent_wheel.as_ref().map(|w| w.selected), Some(0));
+        });
+
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.agent_wheel.as_ref().map(|w| w.selected), Some(1));
+        });
+
+        let claude_node = vcx.debug_bounds("agent-wheel-node-2").unwrap();
+        vcx.simulate_mouse_move(claude_node.center(), None, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert_eq!(app.agent_wheel.as_ref().map(|w| w.selected), Some(2));
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert!(app.agent_wheel.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn agent_wheel_auto_closes_when_pointer_leaves_wheel(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let alpha = GroupKey::Auto(AutoKey::Repo(PathBuf::from("/w/alpha")));
+        app.update(&mut vcx, |app, cx| {
+            *app.tabs[0].auto_group.borrow_mut() = alpha.auto().cloned();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let add_btn = vcx.debug_bounds("sidebar-group-add-0").unwrap();
+        vcx.simulate_mouse_down(add_btn.center(), MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(add_btn.center(), MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        // Moving outside then back inside within the grace delay cancels auto-close.
+        vcx.simulate_mouse_move(
+            gpui::point(px(900.), px(700.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(50));
+        let top_node = vcx.debug_bounds("agent-wheel-node-0").unwrap();
+        vcx.simulate_mouse_move(top_node.center(), None, gpui::Modifiers::none());
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert!(
+                app.agent_wheel.is_some(),
+                "moving back onto the wheel must cancel auto-close"
+            );
+        });
+
+        // Leaving past the circular rim closes the wheel after the grace period.
+        vcx.simulate_mouse_move(
+            gpui::point(px(900.), px(700.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert!(
+                app.agent_wheel.is_none(),
+                "leaving the wheel area should auto-close it"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn working_matrix_spinner_renders_and_arms_pulse(cx: &mut TestAppContext) {
+        let (_app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let pulse = Rc::new(SidebarTreePulse::default());
+        assert!(!pulse.pending.get());
+
+        let pulse_draw = pulse.clone();
+        vcx.draw(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(px(40.), px(40.)),
+            |_, _| {
+                working_matrix_spinner(pulse_draw, gpui::rgb(0x38BDF8).into(), || {
+                    "test-working-spinner".into()
+                })
+            },
+        );
+        let bounds = vcx.debug_bounds("test-working-spinner").unwrap();
+        assert_eq!(bounds.size, gpui::size(px(7.), px(11.)));
+        assert!(pulse.pending.get());
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(43));
+        vcx.run_until_parked();
+        assert!(!pulse.pending.get());
+    }
+
+    #[gpui::test]
     fn tree_pulse_only_rearms_for_visible_work_in_an_active_window(cx: &mut TestAppContext) {
         use crate::core::cli_agent::AgentStatus;
         let (_app, mut vcx, _streams) = harness_with_tabs(cx, 1);
@@ -6754,5 +7000,25 @@ mod tests {
         assert_eq!(format_relative_age(now - 5 * 60_000, now), "5m");
         assert_eq!(format_relative_age(now - 15 * 3_600_000, now), "15h");
         assert_eq!(format_relative_age(now - 3 * 86_400_000, now), "3d");
+    }
+
+    #[test]
+    fn active_row_tint_lifts_dark_accent_luminance() {
+        let accent: gpui::Hsla = gpui::rgb(0x3B82F6).into();
+        let fg: gpui::Hsla = gpui::rgb(0xF8FAFC).into();
+        let lifted = active_row_tint(accent, fg);
+        assert!(lifted.l > accent.l);
+    }
+
+    #[test]
+    fn working_matrix_cells_chases_clockwise_around_six_dot_perimeter() {
+        let f0 = working_matrix_cells(0);
+        let f1 = working_matrix_cells(WORKING_SPINNER_STEP_MS);
+        let coords_f1: Vec<(u8, u8)> = f1.iter().map(|&(c, r, _)| (c, r)).collect();
+        assert_eq!(coords_f1, vec![(1, 0), (1, 1), (1, 2), (0, 2)]);
+        assert_eq!(working_matrix_cells(WORKING_SPINNER_STEP_MS * 6), f0);
+        for pair in f1.windows(2) {
+            assert!(pair[1].2 > pair[0].2);
+        }
     }
 }
