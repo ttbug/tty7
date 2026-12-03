@@ -386,21 +386,16 @@ fn paint_handoff_links(
     }
 }
 
-/// Draw secondary L-shaped tree connectors from a parent session's avatar
-/// straight down and into each nested review child row's left edge.
-#[allow(clippy::too_many_arguments)]
-fn paint_review_links(
+/// Group nested review child connectors by parent slot, anchoring each child tip
+/// at the left edge of its avatar container so pulse light and glow rings meet it.
+fn review_branch_groups(
     pairs: &[(usize, usize)],
     rows: &[Bounds<Pixels>],
     statuses: &[Option<crate::core::cli_agent::AgentStatus>],
+    agents: &[Option<crate::core::cli_agent::CLIAgent>],
     has_header: bool,
-    base: gpui::Hsla,
-    working: gpui::Hsla,
-    waiting: gpui::Hsla,
-    window: &mut Window,
-) {
-    use crate::core::cli_agent::AgentStatus;
-    let scale = window.scale_factor();
+    scale: f32,
+) -> Vec<Vec<TreeBranchItem>> {
     let avatar_offset = row_metrics::ROW_PAD
         + if has_header {
             row_metrics::TREE + row_metrics::GAP
@@ -409,6 +404,8 @@ fn paint_review_links(
         }
         + row_metrics::AVATAR_BOX * 0.5;
     let half_avatar = row_metrics::AVATAR_BOX * 0.5;
+    let mut grouped: std::collections::BTreeMap<usize, Vec<TreeBranchItem>> =
+        std::collections::BTreeMap::new();
     for &(parent_slot, child_slot) in pairs {
         let (Some(parent_row), Some(child_row)) = (rows.get(parent_slot), rows.get(child_slot))
         else {
@@ -420,22 +417,57 @@ fn paint_review_links(
         let raw_x = parent_row.left().as_f32() + avatar_offset;
         let x = ((raw_x - 0.5) * scale).round() / scale + 0.5;
         let root_y = parent_row.center().y.as_f32() + half_avatar + 1.;
-        let tip = gpui::point(child_row.left(), child_row.center().y);
+        let tip = gpui::point(
+            child_row.left() + px(row_metrics::ROW_PAD),
+            child_row.center().y,
+        );
         if tip.x.as_f32() <= x + 1. || tip.y.as_f32() <= root_y {
             continue;
         }
-        let branch = TreeBranch::new(x, root_y.min(tip.y.as_f32()), tip);
-        let status = statuses.get(child_slot).copied().flatten();
-        let ink = match status {
-            Some(AgentStatus::Waiting) => waiting.opacity(0.82),
-            Some(AgentStatus::Working) => working.opacity(0.65),
-            _ => base.opacity(0.85),
-        };
-        let mut path = gpui::PathBuilder::stroke(px(1.));
-        path.move_to(gpui::point(px(branch.x), px(branch.root_y)));
-        path.line_to(branch.point(branch.vertical()));
-        branch.elbow(&mut path);
-        tree_stroke(window, path, ink);
+        grouped
+            .entry(parent_slot)
+            .or_default()
+            .push(TreeBranchItem {
+                branch: TreeBranch::new(x, root_y.min(tip.y.as_f32()), tip),
+                status: statuses.get(child_slot).copied().flatten(),
+                agent: agents.get(child_slot).copied().flatten(),
+            });
+    }
+    grouped
+        .into_values()
+        .map(|mut branches| {
+            branches.sort_by(|a, b| a.branch.tip.y.partial_cmp(&b.branch.tip.y).unwrap());
+            branches
+        })
+        .collect()
+}
+
+/// Draw secondary L-shaped tree connectors from a parent session's avatar
+/// straight down and into each nested review child row's avatar, reusing the
+/// primary tree's pulse flow and avatar glow when a child agent is working.
+#[allow(clippy::too_many_arguments)]
+fn paint_review_links(
+    pairs: &[(usize, usize)],
+    rows: &[Bounds<Pixels>],
+    statuses: &[Option<crate::core::cli_agent::AgentStatus>],
+    agents: &[Option<crate::core::cli_agent::CLIAgent>],
+    has_header: bool,
+    base: gpui::Hsla,
+    working: gpui::Hsla,
+    waiting: gpui::Hsla,
+    pulse: &Rc<SidebarTreePulse>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    for branches in review_branch_groups(
+        pairs,
+        rows,
+        statuses,
+        agents,
+        has_header,
+        window.scale_factor(),
+    ) {
+        paint_sidebar_tree(&branches, base, working, waiting, pulse, window, cx);
     }
 }
 
@@ -3014,11 +3046,14 @@ impl Tty7App {
                                         &review_pairs,
                                         &rows_ref,
                                         &tree_statuses,
+                                        &tree_agents,
                                         has_header,
                                         tree_ink,
                                         working,
                                         waiting,
+                                        &pulse,
                                         window,
+                                        cx,
                                     );
                                 }
                             }
@@ -5671,6 +5706,190 @@ mod fold_tests {
         assert!(
             pulse.pending.get(),
             "visible multi-agent working tree should schedule next pulse frame"
+        );
+    }
+
+    #[test]
+    fn review_branch_groups_align_tips_to_child_avatars_and_group_by_parent() {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent};
+
+        let row = |left: f32, top: f32, width: f32, height: f32| {
+            Bounds::new(
+                gpui::point(px(left), px(top)),
+                gpui::size(px(width), px(height)),
+            )
+        };
+        let rows = [
+            row(0., 10., 220., 40.),
+            row(52., 120., 168., 40.),
+            row(52., 60., 168., 40.),
+            row(52., 180., 168., 0.),
+        ];
+        let statuses = [
+            Some(AgentStatus::Done),
+            Some(AgentStatus::Working),
+            Some(AgentStatus::Waiting),
+            Some(AgentStatus::Working),
+        ];
+        let agents = [
+            Some(CLIAgent::Antigravity),
+            Some(CLIAgent::Claude),
+            Some(CLIAgent::Codex),
+            Some(CLIAgent::Pi),
+        ];
+        let pairs = [(0, 1), (0, 2), (0, 3)];
+
+        let groups = review_branch_groups(&pairs, &rows, &statuses, &agents, true, 1.0);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        assert_eq!(groups[0][0].branch.tip.y, px(80.));
+        assert_eq!(groups[0][1].branch.tip.y, px(140.));
+        assert_eq!(groups[0][0].branch.tip.x, px(52. + row_metrics::ROW_PAD));
+        assert_eq!(groups[0][0].status, Some(AgentStatus::Waiting));
+        assert_eq!(groups[0][0].agent, Some(CLIAgent::Codex));
+        assert_eq!(groups[0][1].status, Some(AgentStatus::Working));
+        assert_eq!(groups[0][1].agent, Some(CLIAgent::Claude));
+
+        let ungrouped_rows = [row(0., 10., 220., 40.), row(28., 60., 192., 40.)];
+        let ungrouped = review_branch_groups(
+            &[(0, 1)],
+            &ungrouped_rows,
+            &[Some(AgentStatus::Done), Some(AgentStatus::Working)],
+            &[Some(CLIAgent::Antigravity), Some(CLIAgent::Codex)],
+            false,
+            1.0,
+        );
+        assert_eq!(ungrouped.len(), 1);
+        assert_eq!(ungrouped[0].len(), 1);
+        assert_eq!(ungrouped[0][0].branch.tip.x, px(28. + row_metrics::ROW_PAD));
+    }
+
+    #[gpui::test]
+    fn review_links_pulse_only_rearms_for_visible_working_children_in_active_window(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent};
+
+        let (_app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let pulse = Rc::new(SidebarTreePulse::default());
+        let draw = |vcx: &mut gpui::VisualTestContext, status, agent, child_y: f32| {
+            let pulse = pulse.clone();
+            vcx.draw(
+                gpui::point(px(0.), px(0.)),
+                gpui::size(px(180.), px(160.)),
+                |_, _| {
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            let rows = [
+                                Bounds::new(
+                                    gpui::point(px(0.), px(10.)),
+                                    gpui::size(px(180.), px(40.)),
+                                ),
+                                Bounds::new(
+                                    gpui::point(px(52.), px(child_y)),
+                                    gpui::size(px(128.), px(40.)),
+                                ),
+                            ];
+                            let statuses = [Some(AgentStatus::Done), status];
+                            let agents = [Some(CLIAgent::Antigravity), agent];
+                            window.with_content_mask(
+                                Some(gpui::ContentMask { bounds }),
+                                |window| {
+                                    paint_review_links(
+                                        &[(0, 1)],
+                                        &rows,
+                                        &statuses,
+                                        &agents,
+                                        true,
+                                        gpui::rgb(0x555555).into(),
+                                        gpui::rgb(0x55ccdd).into(),
+                                        gpui::rgb(0xddaa55).into(),
+                                        &pulse,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            );
+                        },
+                    )
+                    .w(px(180.))
+                    .h(px(160.))
+                },
+            );
+        };
+
+        for status in [
+            None,
+            Some(AgentStatus::Idle),
+            Some(AgentStatus::Done),
+            Some(AgentStatus::Waiting),
+        ] {
+            draw(&mut vcx, status, Some(CLIAgent::Claude), 60.);
+            assert!(
+                !pulse.pending.get(),
+                "static review child states must not request animation frames"
+            );
+        }
+
+        draw(
+            &mut vcx,
+            Some(AgentStatus::Working),
+            Some(CLIAgent::Claude),
+            200.,
+        );
+        assert!(
+            !pulse.pending.get(),
+            "an offscreen working review child must not animate"
+        );
+
+        draw(
+            &mut vcx,
+            Some(AgentStatus::Working),
+            Some(CLIAgent::Claude),
+            60.,
+        );
+        assert!(
+            pulse.pending.get(),
+            "visible working review child should schedule pulse animation frame"
+        );
+
+        vcx.run_until_parked();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(43));
+        vcx.run_until_parked();
+        assert!(
+            !pulse.pending.get(),
+            "the pulse timer is one-shot and clears after firing"
+        );
+
+        draw(
+            &mut vcx,
+            Some(AgentStatus::Working),
+            Some(CLIAgent::Codex),
+            60.,
+        );
+        assert!(
+            pulse.pending.get(),
+            "visible working Codex review child should also schedule pulse frame"
+        );
+
+        vcx.run_until_parked();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(43));
+        vcx.run_until_parked();
+        assert!(!pulse.pending.get());
+
+        vcx.deactivate_window();
+        draw(
+            &mut vcx,
+            Some(AgentStatus::Working),
+            Some(CLIAgent::Claude),
+            60.,
+        );
+        assert!(
+            !pulse.pending.get(),
+            "an inactive window must not schedule review pulse frames"
         );
     }
 

@@ -30,8 +30,9 @@ use crate::ui::pane::{Pane, PaneSlot};
 use crate::ui::right_panel::{META, TEXT};
 
 const REVIEW_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const REVIEW_SETTLE_DELAY: Duration = Duration::from_millis(350);
-const REVIEW_QUIET_TICKS: u32 = 12; // ~3.0s of quiet output for unhooked agents
+const REVIEW_SETTLE_DELAY: Duration = Duration::from_millis(800);
+const REVIEW_QUIET_TICKS: u32 = 32; // ~8.0s of quiet output for unhooked agents
+const REVIEW_HOOK_GRACE: Duration = Duration::from_secs(15);
 const REVIEW_GUIDE_WAIT: Duration = Duration::from_secs(12);
 const REVIEW_GUIDE_SETTLE: Duration = Duration::from_millis(1200);
 
@@ -50,6 +51,33 @@ pub(crate) struct PendingReviewPlan {
     pub(crate) review_pane: Entity<TerminalView>,
     pub(crate) before_lines: Vec<String>,
     pub(crate) capturing: bool,
+    pub(crate) started_at: std::time::Instant,
+    pub(crate) captured_turns: u64,
+    pub(crate) last_quiet_capture_lines: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_trigger_quiet_review_capture(
+    agent: CLIAgent,
+    has_rich: bool,
+    status: Option<AgentStatus>,
+    elapsed: Duration,
+    quiet_ticks: u32,
+    before_lines: &[String],
+    now_lines: &[String],
+    last_quiet_capture_lines: &[String],
+) -> bool {
+    if has_rich || status == Some(AgentStatus::Working) {
+        return false;
+    }
+    let supports_hooks = crate::core::agent_hooks::HookAgent::of_detected(agent).is_some();
+    if supports_hooks && elapsed < REVIEW_HOOK_GRACE {
+        return false;
+    }
+    if quiet_ticks < REVIEW_QUIET_TICKS || now_lines == last_quiet_capture_lines {
+        return false;
+    }
+    extract_review_plan_from_terminal_diff(before_lines, now_lines).is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -583,8 +611,17 @@ impl Tty7App {
                 review_pane,
                 before_lines: before_lines.clone(),
                 capturing: false,
+                started_at: std::time::Instant::now(),
+                captured_turns: 0,
+                last_quiet_capture_lines: Vec::new(),
             },
         );
+
+        enum WatcherTick {
+            Wait,
+            Capture,
+            Closed,
+        }
 
         cx.spawn_in(window, async move |this, cx| {
             let mut last_lines = before_lines;
@@ -595,50 +632,87 @@ impl Tty7App {
                 cx.background_executor().timer(REVIEW_POLL_INTERVAL).await;
 
                 let state = this.update(cx, |app, cx| {
+                    if !app.tabs.iter().any(|t| t.tree_id.get() == review_tab_id) {
+                        return Some(WatcherTick::Closed);
+                    }
+                    let Some(link) = app.review_link_for_tab(review_tab_id) else {
+                        return Some(WatcherTick::Closed);
+                    };
+                    let reviewer_agent = link.reviewer_agent;
                     let pending = app.pending_review_plans.get(&review_tab_id)?;
                     if pending.capturing {
-                        return None;
-                    }
-                    if !app.tabs.iter().any(|t| t.tree_id.get() == review_tab_id) {
-                        return Some(Err(()));
+                        return Some(WatcherTick::Wait);
                     }
                     let view = pending.review_pane.read(cx);
                     let session = view.agent_session();
                     let has_rich = session.as_ref().is_some_and(|s| s.rich);
-                    let hook_done = session.as_ref().is_some_and(|s| {
-                        s.turns > 0 && s.status == AgentStatus::Done && !s.inferred
-                    });
-                    if hook_done {
-                        return Some(Ok(true));
+                    let status = session.as_ref().map(|s| s.status);
+                    if has_rich {
+                        quiet_ticks = 0;
+                        let hook_done = session.as_ref().is_some_and(|s| {
+                            s.turns > pending.captured_turns
+                                && s.status == AgentStatus::Done
+                                && !s.inferred
+                        });
+                        return Some(if hook_done {
+                            WatcherTick::Capture
+                        } else {
+                            WatcherTick::Wait
+                        });
                     }
-                    if !has_rich {
-                        let now_lines = view.snapshot_tail_lines(300);
-                        if now_lines != last_lines {
-                            last_lines = now_lines;
-                            saw_output = true;
-                            quiet_ticks = 0;
-                        } else if saw_output {
-                            quiet_ticks += 1;
-                            if quiet_ticks >= REVIEW_QUIET_TICKS {
-                                return Some(Ok(true));
-                            }
+                    let now_lines = view.snapshot_tail_lines(1500);
+                    if now_lines != last_lines {
+                        last_lines = now_lines;
+                        saw_output = true;
+                        quiet_ticks = 0;
+                        return Some(WatcherTick::Wait);
+                    }
+                    if status == Some(AgentStatus::Working) {
+                        saw_output = true;
+                        quiet_ticks = 0;
+                        return Some(WatcherTick::Wait);
+                    }
+                    let elapsed = pending.started_at.elapsed();
+                    let supports_hooks =
+                        crate::core::agent_hooks::HookAgent::of_detected(reviewer_agent).is_some();
+                    if supports_hooks && elapsed < REVIEW_HOOK_GRACE {
+                        quiet_ticks = 0;
+                        return Some(WatcherTick::Wait);
+                    }
+                    if saw_output {
+                        quiet_ticks += 1;
+                        if should_trigger_quiet_review_capture(
+                            reviewer_agent,
+                            has_rich,
+                            status,
+                            elapsed,
+                            quiet_ticks,
+                            &pending.before_lines,
+                            &now_lines,
+                            &pending.last_quiet_capture_lines,
+                        ) {
+                            return Some(WatcherTick::Capture);
                         }
                     }
-                    Some(Ok(false))
+                    Some(WatcherTick::Wait)
                 });
 
                 match state {
-                    Ok(Some(Ok(true))) => {
+                    Ok(Some(WatcherTick::Capture)) => {
                         cx.background_executor().timer(REVIEW_SETTLE_DELAY).await;
                         let _ = this.update_in(cx, |app, window, cx| {
-                            if app.pending_review_plans.contains_key(&review_tab_id) {
+                            if app
+                                .pending_review_plans
+                                .get(&review_tab_id)
+                                .is_some_and(|p| !p.capturing)
+                            {
                                 app.capture_review_plan(review_tab_id, None, window, cx);
                             }
                         });
-                        break;
+                        quiet_ticks = 0;
                     }
-                    Ok(Some(Ok(false))) => continue,
-                    Ok(Some(Err(()))) => {
+                    Ok(Some(WatcherTick::Wait)) => continue,
+                    Ok(Some(WatcherTick::Closed)) => {
                         let _ = this.update(cx, |app, _| {
                             app.pending_review_plans.remove(&review_tab_id);
                         });
@@ -684,15 +758,27 @@ impl Tty7App {
             return;
         };
 
-        let (host, session_id, is_local, after_lines) = {
+        let (host, session_id, current_turns, is_working, is_local, after_lines) = {
             let view = review_view.read(cx);
+            let session = view.agent_session();
             (
                 view.host(cx),
-                view.agent_session().and_then(|s| s.session_id),
+                session.as_ref().and_then(|s| s.session_id.clone()),
+                session.as_ref().map_or(0, |s| s.turns),
+                session
+                    .as_ref()
+                    .is_some_and(|s| s.status == AgentStatus::Working),
                 view.remote_context().is_none(),
-                view.snapshot_tail_lines(600),
+                view.snapshot_tail_lines(1500),
             )
         };
+
+        if after_action.is_none() && is_working {
+            if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
+                pending.capturing = false;
+            }
+            return;
+        }
 
         let mut plan_body = None;
         if is_local && let (Some(sid), Some(roots)) = (session_id.as_deref(), Roots::local()) {
@@ -712,8 +798,24 @@ impl Tty7App {
             if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
                 pending.capturing = false;
             }
-            if after_action.is_some() {
-                window.push_notification(t(L10nKey::ReviewPlanEmpty), cx);
+            if let Some(action) = after_action {
+                if let Some(existing_path) = link.plan_path.filter(|p| !is_local || p.exists()) {
+                    match action {
+                        ReviewPlanAction::OpenDoc => {
+                            self.open_review_doc(existing_path, window, cx);
+                        }
+                        ReviewPlanAction::SendBackToParent => {
+                            self.deliver_review_plan_to_parent(
+                                review_tab_id,
+                                existing_path,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                } else {
+                    window.push_notification(t(L10nKey::ReviewPlanEmpty), cx);
+                }
             }
             return;
         };
@@ -730,11 +832,14 @@ impl Tty7App {
         );
 
         let Some(host) = host else {
-            self.pending_review_plans.remove(&review_tab_id);
+            if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
+                pending.capturing = false;
+            }
             return;
         };
 
         let path_for_task = plan_path.clone();
+        let quiet_snapshot = after_lines;
         HostOps::run_in(
             host,
             window,
@@ -748,7 +853,15 @@ impl Tty7App {
                 Ok::<_, String>(path_for_task)
             },
             move |app, result, window, cx| {
-                app.pending_review_plans.remove(&review_tab_id);
+                if !app.tabs.iter().any(|t| t.tree_id.get() == review_tab_id) {
+                    app.pending_review_plans.remove(&review_tab_id);
+                } else if let Some(pending) = app.pending_review_plans.get_mut(&review_tab_id) {
+                    pending.capturing = false;
+                    if result.is_ok() {
+                        pending.captured_turns = pending.captured_turns.max(current_turns);
+                        pending.last_quiet_capture_lines = quiet_snapshot;
+                    }
+                }
                 match result {
                     Ok(written_path) => {
                         if let Some(l) = app.review_link_for_tab_mut(review_tab_id) {
@@ -828,15 +941,8 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(link) = self.review_link_for_tab(review_tab_id).cloned() else {
+        if self.review_link_for_tab(review_tab_id).is_none() {
             return;
-        };
-        if let Some(plan_path) = link.plan_path {
-            let is_local = self.active_host(cx).is_some_and(|h| h.id().is_local());
-            if !is_local || plan_path.exists() {
-                self.open_review_doc(plan_path, window, cx);
-                return;
-            }
         }
         self.capture_review_plan(review_tab_id, Some(ReviewPlanAction::OpenDoc), window, cx);
     }
@@ -857,13 +963,6 @@ impl Tty7App {
         {
             window.push_notification(t(L10nKey::ReviewParentClosed), cx);
             return;
-        }
-        if let Some(plan_path) = link.plan_path {
-            let is_local = self.active_host(cx).is_some_and(|h| h.id().is_local());
-            if !is_local || plan_path.exists() {
-                self.deliver_review_plan_to_parent(review_tab_id, plan_path, window, cx);
-                return;
-            }
         }
         self.capture_review_plan(
             review_tab_id,
@@ -1309,5 +1408,88 @@ mod tests {
             fallback,
             crate::ui::handoff_prompt::ALLOWED_RELAY_AGENTS.to_vec()
         );
+    }
+
+    #[test]
+    fn quiet_capture_gate_suppresses_working_grace_and_duplicate_snapshots() {
+        let before = vec!["Claude Code".into()];
+        let chrome_or_guide_only = vec![
+            "Claude Code".into(),
+            "> 请先读取独立审查上下文文件 `.tmp/reviews/a-context.md`".into(),
+            "────────────────".into(),
+            "❯".into(),
+        ];
+        let with_reply = vec![
+            "Claude Code".into(),
+            "> 请先读取独立审查上下文文件 `.tmp/reviews/a-context.md`".into(),
+            "### 总体裁决：通过".into(),
+            "未发现阻断问题。".into(),
+        ];
+
+        assert!(!should_trigger_quiet_review_capture(
+            CLIAgent::Claude,
+            true,
+            Some(AgentStatus::Done),
+            Duration::from_secs(30),
+            REVIEW_QUIET_TICKS,
+            &before,
+            &with_reply,
+            &[],
+        ));
+
+        assert!(!should_trigger_quiet_review_capture(
+            CLIAgent::Claude,
+            false,
+            Some(AgentStatus::Working),
+            Duration::from_secs(30),
+            REVIEW_QUIET_TICKS,
+            &before,
+            &with_reply,
+            &[],
+        ));
+
+        assert!(!should_trigger_quiet_review_capture(
+            CLIAgent::Claude,
+            false,
+            None,
+            Duration::from_secs(5),
+            REVIEW_QUIET_TICKS,
+            &before,
+            &with_reply,
+            &[],
+        ));
+
+        assert!(!should_trigger_quiet_review_capture(
+            CLIAgent::Claude,
+            false,
+            Some(AgentStatus::Idle),
+            Duration::from_secs(20),
+            REVIEW_QUIET_TICKS,
+            &before,
+            &chrome_or_guide_only,
+            &[],
+        ));
+
+        assert!(should_trigger_quiet_review_capture(
+            CLIAgent::Claude,
+            false,
+            Some(AgentStatus::Idle),
+            Duration::from_secs(20),
+            REVIEW_QUIET_TICKS,
+            &before,
+            &with_reply,
+            &[],
+        ));
+
+        assert!(!should_trigger_quiet_review_capture(
+            CLIAgent::Claude,
+            false,
+            Some(AgentStatus::Idle),
+            Duration::from_secs(20),
+            REVIEW_QUIET_TICKS,
+            &before,
+            &with_reply,
+            &with_reply,
+        ));
     }
 }

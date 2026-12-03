@@ -151,14 +151,10 @@ pub fn latest_assistant_reply(roots: &Roots, key: &SessionKey) -> Option<String>
                 .collect();
             files.sort_by_key(|file| std::cmp::Reverse(file.modified));
             let file = files.into_iter().next()?;
-            let (_, tail) = ends(&file.path, file.len).ok()?;
-            let source = if tail.is_empty() {
-                std::fs::read_to_string(&file.path).ok()?
-            } else {
-                tail
-            };
-            codex_latest_reply(&source)
+            read_reply_with_fallback(&file.path, file.len, codex_latest_reply)
         }
+        CLIAgent::OpenCode => latest_opencode_reply(roots, &key.id),
+        CLIAgent::Pi => latest_pi_reply(roots, &key.id),
         _ => None,
     }
 }
@@ -445,49 +441,156 @@ pub(crate) fn codex_session_context(jsonl: &str, full_session: bool) -> SessionC
     }
 }
 
+fn read_reply_tail(path: &Path, len: u64) -> Option<String> {
+    const REPLY_TAIL_BYTES: u64 = 512 * 1024;
+    if len <= REPLY_TAIL_BYTES {
+        return std::fs::read_to_string(path).ok();
+    }
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(len.saturating_sub(REPLY_TAIL_BYTES)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(REPLY_TAIL_BYTES).read_to_end(&mut tail).ok()?;
+    Some(String::from_utf8_lossy(&tail).into_owned())
+}
+
+fn read_reply_with_fallback(
+    path: &Path,
+    len: u64,
+    extract: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    const REPLY_TAIL_BYTES: u64 = 512 * 1024;
+    const MAX_FULL_REPLY_BYTES: u64 = 4 * 1024 * 1024;
+    let tail = read_reply_tail(path, len)?;
+    if let Some(reply) = extract(&tail) {
+        return Some(reply);
+    }
+    if len > REPLY_TAIL_BYTES && len <= MAX_FULL_REPLY_BYTES {
+        let full = std::fs::read_to_string(path).ok()?;
+        return extract(&full);
+    }
+    None
+}
+
 fn latest_claude_reply(projects_root: &Path, agent: CLIAgent, session_id: &str) -> Option<String> {
     let mut files = claude_files(projects_root, agent);
     files.retain(|file| file.path.file_stem().and_then(|s| s.to_str()) == Some(session_id));
     files.sort_by_key(|file| std::cmp::Reverse(file.modified));
     let file = files.into_iter().next()?;
-    let (_, tail) = ends(&file.path, file.len).ok()?;
-    let source = if tail.is_empty() {
-        std::fs::read_to_string(&file.path).ok()?
-    } else {
-        tail
-    };
-    claude_latest_reply(&source)
+    read_reply_with_fallback(&file.path, file.len, claude_latest_reply)
+}
+
+fn claude_assistant_record_text(record: &Value) -> Option<(Option<&str>, String)> {
+    if record.get("type").and_then(Value::as_str) != Some("assistant")
+        || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let message = record.get("message")?;
+    if str_field(message, "model") == Some("<synthetic>") {
+        return None;
+    }
+    let parts = message.get("content").and_then(Value::as_array)?;
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if texts.is_empty() {
+        return None;
+    }
+    Some((str_field(message, "id"), texts.join("\n\n")))
 }
 
 pub(crate) fn claude_latest_reply(jsonl: &str) -> Option<String> {
-    for record in records(jsonl).rev() {
-        if record.get("type").and_then(Value::as_str) != Some("assistant")
-            || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    let recs: Vec<Value> = records(jsonl).collect();
+    let (end_idx, target_id, last_text) =
+        recs.iter().enumerate().rev().find_map(|(idx, record)| {
+            let (msg_id, text) = claude_assistant_record_text(record)?;
+            Some((idx, msg_id.map(str::to_string), text))
+        })?;
+
+    let Some(target_id) = target_id else {
+        return Some(last_text);
+    };
+
+    let mut segments = vec![last_text];
+    for record in recs[..end_idx].iter().rev() {
+        if record.get("type").and_then(Value::as_str) == Some("user")
+            && record.get("isSidechain").and_then(Value::as_bool) != Some(true)
+            && record.get("isMeta").and_then(Value::as_bool) != Some(true)
         {
-            continue;
+            break;
         }
-        let Some(parts) = record
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        let text: String = parts
-            .iter()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect();
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+        if record.get("type").and_then(Value::as_str) == Some("assistant")
+            && record.get("isSidechain").and_then(Value::as_bool) != Some(true)
+        {
+            let msg_id = record.get("message").and_then(|m| str_field(m, "id"));
+            if msg_id.is_some_and(|id| id != target_id) {
+                break;
+            }
+            if let Some((Some(id), text)) = claude_assistant_record_text(record)
+                && id == target_id
+            {
+                segments.push(text);
+            }
         }
     }
-    None
+    segments.reverse();
+    Some(segments.join("\n\n"))
+}
+
+fn codex_response_message_text(payload: &Value) -> Option<String> {
+    let parts = payload.get("content").and_then(Value::as_array)?;
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
 pub(crate) fn codex_latest_reply(jsonl: &str) -> Option<String> {
-    for record in records(jsonl).rev() {
+    let recs: Vec<Value> = records(jsonl).collect();
+    let turn_start = recs
+        .iter()
+        .rposition(|record| {
+            record.get("type").and_then(Value::as_str) == Some("event_msg")
+                && record
+                    .get("payload")
+                    .and_then(|p| p.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("user_message")
+        })
+        .map_or(0, |idx| idx + 1);
+    let turn = &recs[turn_start..];
+
+    if let Some(msg) = turn.iter().rev().find_map(|record| {
+        let payload = record.get("payload")?;
+        (record.get("type").and_then(Value::as_str) == Some("event_msg")
+            && payload.get("type").and_then(Value::as_str) == Some("task_complete"))
+        .then(|| str_field(payload, "last_agent_message").map(str::to_string))
+        .flatten()
+    }) {
+        return Some(msg);
+    }
+
+    if let Some(msg) = turn.iter().rev().find_map(|record| {
+        let payload = record.get("payload")?;
+        (record.get("type").and_then(Value::as_str) == Some("response_item")
+            && payload.get("type").and_then(Value::as_str) == Some("message")
+            && payload.get("role").and_then(Value::as_str) == Some("assistant")
+            && payload.get("phase").and_then(Value::as_str) == Some("final_answer"))
+        .then(|| codex_response_message_text(payload))
+        .flatten()
+    }) {
+        return Some(msg);
+    }
+
+    for record in turn.iter().rev() {
         let Some(payload) = record.get("payload") else {
             continue;
         };
@@ -503,21 +606,141 @@ pub(crate) fn codex_latest_reply(jsonl: &str) -> Option<String> {
                 if payload.get("type").and_then(Value::as_str) == Some("message")
                     && payload.get("role").and_then(Value::as_str) == Some("assistant") =>
             {
-                if let Some(parts) = payload.get("content").and_then(Value::as_array) {
-                    let text: String = parts
-                        .iter()
-                        .filter_map(|p| p.get("text").and_then(Value::as_str))
-                        .collect();
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
-                    }
+                if let Some(text) = codex_response_message_text(payload) {
+                    return Some(text);
                 }
             }
             _ => {}
         }
     }
     None
+}
+
+fn latest_opencode_reply(roots: &Roots, session_id: &str) -> Option<String> {
+    for db in opencode_dbs(roots) {
+        let Some(conn) = open_read_only(&db) else {
+            continue;
+        };
+        let Ok(mut msg_stmt) = conn.prepare(
+            "SELECT id FROM message \
+             WHERE session_id = ?1 AND json_extract(data, '$.role') = 'assistant' \
+             ORDER BY time_created DESC, id DESC LIMIT 20",
+        ) else {
+            continue;
+        };
+        let Ok(msg_ids) = msg_stmt
+            .query_map([session_id], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        else {
+            continue;
+        };
+        let Ok(mut part_stmt) = conn.prepare(
+            "SELECT data FROM part \
+             WHERE message_id = ?1 AND session_id = ?2 \
+             ORDER BY id",
+        ) else {
+            continue;
+        };
+        for message_id in msg_ids {
+            let Ok(parts) = part_stmt
+                .query_map([&message_id, session_id], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            else {
+                continue;
+            };
+            let texts: Vec<String> = parts
+                .into_iter()
+                .filter_map(|raw| {
+                    let part: Value = serde_json::from_str(&raw).ok()?;
+                    if str_field(&part, "type") != Some("text")
+                        || part.get("synthetic").and_then(Value::as_bool) == Some(true)
+                    {
+                        return None;
+                    }
+                    str_field(&part, "text").map(str::to_string)
+                })
+                .collect();
+            if !texts.is_empty() {
+                return Some(texts.join("\n\n"));
+            }
+        }
+    }
+    None
+}
+
+fn pi_content_texts(content: &Value) -> Option<String> {
+    match content {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Array(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| {
+                    let kind = p.get("type").and_then(Value::as_str);
+                    matches!(kind, None | Some("text" | "output_text" | "input_text"))
+                        .then(|| str_field(p, "text"))
+                        .flatten()
+                })
+                .collect();
+            (!texts.is_empty()).then(|| texts.join("\n\n"))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn pi_latest_reply(jsonl: &str) -> Option<String> {
+    records(jsonl).rev().find_map(|record| {
+        if str_field(&record, "type") != Some("message") {
+            return None;
+        }
+        let message = record.get("message")?;
+        if str_field(message, "role") != Some("assistant") {
+            return None;
+        }
+        pi_content_texts(message.get("content")?)
+    })
+}
+
+fn pi_session_matches(path: &Path, session_id: &str) -> bool {
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && (stem == session_id || stem.ends_with(&format!("_{session_id}")))
+    {
+        return true;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut head = Vec::new();
+    if (&file).take(16 * 1024).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&head);
+    records(&text).any(|r| {
+        str_field(&r, "type") == Some("session") && str_field(&r, "id") == Some(session_id)
+    })
+}
+
+fn latest_pi_reply(roots: &Roots, session_id: &str) -> Option<String> {
+    let mut files = pi_files(&roots.pi.join("sessions"), CLIAgent::Pi);
+    files.sort_by_key(|file| std::cmp::Reverse(file.modified));
+    let suffix = format!("_{session_id}");
+    let matched = files
+        .iter()
+        .find(|file| {
+            file.path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem == session_id || stem.ends_with(&suffix))
+        })
+        .or_else(|| {
+            files
+                .iter()
+                .take(50)
+                .find(|file| pi_session_matches(&file.path, session_id))
+        })?;
+    read_reply_with_fallback(&matched.path, matched.len, pi_latest_reply)
 }
 
 /// Repair missing Codex IDs before the host hands its saved panes to a client.
@@ -3219,6 +3442,134 @@ mod tests {
             !found
                 .iter()
                 .any(|s| s.id == "agy-sub" || s.id == "ide-only")
+        );
+    }
+
+    #[test]
+    fn claude_latest_reply_skips_synthetic_and_joins_streaming_message_chunks() {
+        let jsonl = lines(&[
+            json!({
+                "type": "user",
+                "message": {"content": "first question"}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"id": "msg_old", "model": "claude-opus-4-6", "content": [{"type": "text", "text": "old turn reply"}]}
+            }),
+            json!({
+                "type": "user",
+                "message": {"content": "review this change"}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"id": "msg_prev", "model": "claude-opus-4-6", "content": [{"type": "text", "text": "Let me inspect files first."}]}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"id": "msg_final", "model": "claude-opus-4-6", "content": [{"type": "text", "text": "### 总体裁决：需修复"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"id": "msg_final", "model": "claude-opus-4-6", "content": [{"type": "thinking", "thinking": "hidden"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"id": "msg_final", "model": "claude-opus-4-6", "content": [{"type": "text", "text": "- P0: 修复竞态"}, {"type": "text", "text": "- P1: 补充测试"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {"id": "msg_syn", "model": "<synthetic>", "content": [{"type": "text", "text": "No response requested."}]}
+            }),
+        ]);
+        assert_eq!(
+            claude_latest_reply(&jsonl).as_deref(),
+            Some("### 总体裁决：需修复\n\n- P0: 修复竞态\n\n- P1: 补充测试")
+        );
+    }
+
+    #[test]
+    fn codex_latest_reply_prefers_final_answer_and_task_complete_after_latest_user_turn() {
+        let with_task_complete = lines(&[
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "old prompt"}}),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "old result"}}),
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "review now"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking diff..."}]}}),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "### 总体裁决：通过\n无 P0/P1 问题"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "trailing note"}]}}),
+        ]);
+        assert_eq!(
+            codex_latest_reply(&with_task_complete).as_deref(),
+            Some("### 总体裁决：通过\n无 P0/P1 问题")
+        );
+
+        let with_final_phase = lines(&[
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "review now"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": "### 总体裁决：有条件通过"}, {"type": "output_text", "text": "- P1: 增加空值检查"}]}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "done"}]}}),
+        ]);
+        assert_eq!(
+            codex_latest_reply(&with_final_phase).as_deref(),
+            Some("### 总体裁决：有条件通过\n\n- P1: 增加空值检查")
+        );
+    }
+
+    #[test]
+    fn latest_assistant_reply_reads_opencode_and_pi_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let roots = Roots::under(h);
+
+        let oc_dir = h.join(".local/share/opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        let conn = opencode_db(&oc_dir.join("opencode.db"));
+        conn.execute_batch(
+            "INSERT INTO message VALUES
+                ('m_user', 'ses_named', 10, '{\"role\":\"user\"}'),
+                ('m_asst_1', 'ses_named', 20, '{\"role\":\"assistant\"}'),
+                ('m_asst_2', 'ses_named', 30, '{\"role\":\"assistant\"}');
+             INSERT INTO part VALUES
+                ('p1', 'm_asst_1', 'ses_named', '{\"type\":\"text\",\"text\":\"earlier\"}'),
+                ('p2', 'm_asst_2', 'ses_named', '{\"type\":\"text\",\"text\":\"sys\",\"synthetic\":true}'),
+                ('p3', 'm_asst_2', 'ses_named', '{\"type\":\"text\",\"text\":\"### 总体裁决：需修改\"}'),
+                ('p4', 'm_asst_2', 'ses_named', '{\"type\":\"text\",\"text\":\"- P0: 修复溢出\"}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let oc_reply = latest_assistant_reply(
+            &roots,
+            &SessionKey {
+                agent: CLIAgent::OpenCode,
+                id: "ses_named".into(),
+            },
+        );
+        assert_eq!(
+            oc_reply.as_deref(),
+            Some("### 总体裁决：需修改\n\n- P0: 修复溢出")
+        );
+
+        let pi_path = h.join(".pi/agent/sessions/--proj--/2026-12-03_pi-rev-1.jsonl");
+        std::fs::create_dir_all(pi_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &pi_path,
+            lines(&[
+                json!({"type": "session", "id": "pi-rev-1", "cwd": "/proj"}),
+                json!({"type": "message", "message": {"role": "user", "content": "review"}}),
+                json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "..."}, {"type": "text", "text": "### 总体裁决：通过"}, {"type": "text", "text": "建议补充单测"}]}}),
+            ]),
+        )
+        .unwrap();
+
+        let pi_reply = latest_assistant_reply(
+            &roots,
+            &SessionKey {
+                agent: CLIAgent::Pi,
+                id: "pi-rev-1".into(),
+            },
+        );
+        assert_eq!(
+            pi_reply.as_deref(),
+            Some("### 总体裁决：通过\n\n建议补充单测")
         );
     }
 }

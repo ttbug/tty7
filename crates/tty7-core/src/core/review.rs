@@ -276,9 +276,15 @@ pub fn extract_review_plan_from_terminal_diff(
         return None;
     }
     let anchors = [
+        "暂不修改项目代码或执行 Git 变更",
+        "暂不修改项目代码",
+        "P0/P1/P2 分级修复方案",
+        "分级修复方案",
         "本轮仅输出总体裁决与 P0/P1/P2 分级修复方案",
+        "本轮仅输出总体裁决",
         "完成独立质量审查",
         "请先读取独立审查上下文文件",
+        "-context.md",
     ];
     let start = anchors
         .iter()
@@ -402,5 +408,26 @@ mod tests {
         ];
         let plan = extract_review_plan_from_terminal_diff(&before, &after).unwrap();
         assert_eq!(plan, "### 总体裁决：有条件通过\n- P0：修复空指针");
+    }
+
+    #[test]
+    fn extract_review_plan_skips_hard_wrapped_guide_lines() {
+        let before = vec!["OpenCode".into()];
+        let after = vec![
+            "OpenCode".into(),
+            "> 请先读取独立审查上下文文件 `.tmp/reviews/20261203-r1-codex-by-opencode-".into(),
+            "context.md` 完成独立质量审查，本轮仅输出总体裁决与 P0/P1/P2 分级修复方案，".into(),
+            "暂不修改项目代码或执行 Git 变更。".into(),
+            "⠋ Reading files...".into(),
+            "### 总体裁决：需修复".into(),
+            "- P0：补全最终裁决回写".into(),
+            "- P1：支持多轮刷新".into(),
+            "────────────────".into(),
+        ];
+        let plan = extract_review_plan_from_terminal_diff(&before, &after).unwrap();
+        assert_eq!(
+            plan,
+            "### 总体裁决：需修复\n- P0：补全最终裁决回写\n- P1：支持多轮刷新"
+        );
     }
 }
