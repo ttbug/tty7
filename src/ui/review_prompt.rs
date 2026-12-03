@@ -1253,25 +1253,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_candidates_exclude_gemini_qwen_and_crush_and_keep_other_sources() {
+    fn review_candidates_allow_only_configured_relay_agents_and_keep_allowed_sources() {
         let filtered = crate::ui::handoff_prompt::filter_relay_candidates(
             vec![
                 CLIAgent::Gemini,
                 CLIAgent::Codex,
                 CLIAgent::Qwen,
                 CLIAgent::Crush,
+                CLIAgent::Cursor,
+                CLIAgent::OhMyPi,
+                CLIAgent::Pi,
+                CLIAgent::OpenCode,
+                CLIAgent::Grok,
                 CLIAgent::Claude,
             ],
             Some(CLIAgent::Qwen),
             false,
         );
-        assert_eq!(filtered, vec![CLIAgent::Codex, CLIAgent::Claude]);
+        assert_eq!(
+            filtered,
+            vec![
+                CLIAgent::Codex,
+                CLIAgent::Pi,
+                CLIAgent::OpenCode,
+                CLIAgent::Grok,
+                CLIAgent::Claude,
+            ]
+        );
 
         let appended = crate::ui::handoff_prompt::filter_relay_candidates(
-            vec![CLIAgent::Codex, CLIAgent::Gemini],
-            Some(CLIAgent::Antigravity),
+            vec![CLIAgent::Codex, CLIAgent::Gemini, CLIAgent::Cursor],
+            Some(CLIAgent::Pi),
             false,
         );
-        assert_eq!(appended, vec![CLIAgent::Codex, CLIAgent::Antigravity]);
+        assert_eq!(appended, vec![CLIAgent::Codex, CLIAgent::Pi]);
+        assert_eq!(default_reviewer_index(&appended, Some(CLIAgent::Pi)), 0);
+
+        let appended_grok = crate::ui::handoff_prompt::filter_relay_candidates(
+            vec![CLIAgent::Grok, CLIAgent::Codex],
+            Some(CLIAgent::Grok),
+            false,
+        );
+        assert_eq!(appended_grok, vec![CLIAgent::Grok, CLIAgent::Codex]);
+        assert_eq!(
+            default_reviewer_index(&appended_grok, Some(CLIAgent::Grok)),
+            1
+        );
+
+        let fallback = crate::ui::handoff_prompt::filter_relay_candidates(
+            vec![CLIAgent::Gemini, CLIAgent::OhMyPi, CLIAgent::Cursor],
+            Some(CLIAgent::OhMyPi),
+            false,
+        );
+        assert_eq!(
+            fallback,
+            crate::ui::handoff_prompt::ALLOWED_RELAY_AGENTS.to_vec()
+        );
     }
 }

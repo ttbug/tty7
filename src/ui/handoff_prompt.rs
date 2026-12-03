@@ -62,20 +62,30 @@ fn unix_secs_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn is_excluded_relay_agent(agent: CLIAgent) -> bool {
-    matches!(agent, CLIAgent::Gemini | CLIAgent::Qwen | CLIAgent::Crush)
+pub(crate) const ALLOWED_RELAY_AGENTS: [CLIAgent; 6] = [
+    CLIAgent::Claude,
+    CLIAgent::Codex,
+    CLIAgent::Pi,
+    CLIAgent::Antigravity,
+    CLIAgent::OpenCode,
+    CLIAgent::Grok,
+];
+
+fn is_allowed_relay_agent(agent: CLIAgent) -> bool {
+    ALLOWED_RELAY_AGENTS.contains(&agent)
 }
 
 /// Filter selectable target agents for session handoff and independent review,
-/// removing excluded agents (`Gemini`, `Qwen Code`, `Crush`).
+/// keeping only the allowed relay agents (`Claude Code`, `Codex`, `Pi`,
+/// `Antigravity`, `OpenCode`, `Grok`).
 pub(crate) fn filter_relay_candidates(
     mut agents: Vec<CLIAgent>,
     source_agent: Option<CLIAgent>,
     prepend_source: bool,
 ) -> Vec<CLIAgent> {
-    agents.retain(|a| !is_excluded_relay_agent(*a));
+    agents.retain(|a| is_allowed_relay_agent(*a));
     if let Some(src) = source_agent
-        && !is_excluded_relay_agent(src)
+        && is_allowed_relay_agent(src)
         && !agents.contains(&src)
     {
         if prepend_source {
@@ -85,7 +95,7 @@ pub(crate) fn filter_relay_candidates(
         }
     }
     if agents.is_empty() {
-        agents = vec![CLIAgent::Antigravity, CLIAgent::Codex, CLIAgent::Claude];
+        agents = ALLOWED_RELAY_AGENTS.to_vec();
     }
     agents
 }
@@ -1110,18 +1120,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handoff_candidates_exclude_gemini_qwen_and_crush_and_fallback() {
+    fn handoff_candidates_allow_only_configured_relay_agents_and_fallback() {
+        let filtered_all = filter_relay_candidates(CLIAgent::ALL.to_vec(), None, true);
+        assert_eq!(
+            filtered_all,
+            vec![
+                CLIAgent::Claude,
+                CLIAgent::Codex,
+                CLIAgent::OpenCode,
+                CLIAgent::Pi,
+                CLIAgent::Antigravity,
+                CLIAgent::Grok,
+            ]
+        );
+
         let offered = vec![
             CLIAgent::Antigravity,
             CLIAgent::Gemini,
             CLIAgent::Codex,
+            CLIAgent::OhMyPi,
             CLIAgent::Qwen,
             CLIAgent::Crush,
+            CLIAgent::Cursor,
+            CLIAgent::OpenCode,
+            CLIAgent::Pi,
+            CLIAgent::Grok,
             CLIAgent::Claude,
         ];
         assert_eq!(
-            filter_relay_candidates(offered, Some(CLIAgent::Gemini), true),
-            vec![CLIAgent::Antigravity, CLIAgent::Codex, CLIAgent::Claude]
+            filter_relay_candidates(offered.clone(), Some(CLIAgent::Gemini), true),
+            vec![
+                CLIAgent::Antigravity,
+                CLIAgent::Codex,
+                CLIAgent::OpenCode,
+                CLIAgent::Pi,
+                CLIAgent::Grok,
+                CLIAgent::Claude,
+            ]
+        );
+        assert_eq!(
+            filter_relay_candidates(offered.clone(), Some(CLIAgent::OhMyPi), true),
+            vec![
+                CLIAgent::Antigravity,
+                CLIAgent::Codex,
+                CLIAgent::OpenCode,
+                CLIAgent::Pi,
+                CLIAgent::Grok,
+                CLIAgent::Claude,
+            ]
+        );
+        assert_eq!(
+            filter_relay_candidates(offered, Some(CLIAgent::Cursor), true),
+            vec![
+                CLIAgent::Antigravity,
+                CLIAgent::Codex,
+                CLIAgent::OpenCode,
+                CLIAgent::Pi,
+                CLIAgent::Grok,
+                CLIAgent::Claude,
+            ]
+        );
+        assert_eq!(
+            filter_relay_candidates(vec![CLIAgent::Codex], Some(CLIAgent::Grok), true),
+            vec![CLIAgent::Grok, CLIAgent::Codex]
         );
         assert_eq!(
             filter_relay_candidates(vec![CLIAgent::Codex], Some(CLIAgent::Antigravity), true),
@@ -1129,11 +1190,21 @@ mod tests {
         );
         assert_eq!(
             filter_relay_candidates(
-                vec![CLIAgent::Gemini, CLIAgent::Qwen, CLIAgent::Crush],
+                vec![
+                    CLIAgent::Gemini,
+                    CLIAgent::Qwen,
+                    CLIAgent::Crush,
+                    CLIAgent::OhMyPi,
+                    CLIAgent::Cursor,
+                ],
                 Some(CLIAgent::Crush),
                 true
             ),
-            vec![CLIAgent::Antigravity, CLIAgent::Codex, CLIAgent::Claude]
+            ALLOWED_RELAY_AGENTS.to_vec()
+        );
+        assert_eq!(
+            filter_relay_candidates(vec![], None, true),
+            ALLOWED_RELAY_AGENTS.to_vec()
         );
     }
 }
