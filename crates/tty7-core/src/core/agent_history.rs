@@ -101,12 +101,30 @@ pub fn session_title(roots: &Roots, key: &SessionKey) -> Option<String> {
         })?,
         CLIAgent::Antigravity => {
             let conn = open_read_only(&roots.antigravity.join("conversation_summaries.db"))?;
-            conn.query_row(
-                "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+            match conn.query_row(
+                "SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?1",
                 [&key.id],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()?
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            ) {
+                Ok((title, preview)) => title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| preview.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)?,
+                Err(_) => conn
+                    .query_row(
+                        "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                        [&key.id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .ok()??,
+            }
         }
         _ => return None,
     };
@@ -756,14 +774,17 @@ pub(crate) fn recover_codex_sessions(
         let Some(agent) = pane.agent.as_mut() else {
             continue;
         };
-        if agent.agent != CLIAgent::Codex || agent.session_id.is_some() || pane.ssh_spec.is_some() {
+        if agent.session_id.is_some() || pane.ssh_spec.is_some() {
             continue;
         }
         let id = agent
             .launch_argv
             .as_deref()
-            .and_then(|argv| CLIAgent::Codex.resumed_session_id(argv))
+            .and_then(|argv| agent.agent.resumed_session_id(argv))
             .or_else(|| {
+                if agent.agent != CLIAgent::Codex {
+                    return None;
+                }
                 let prefix = codex_title_session_prefix(pane.osc_title.as_deref()?)?;
                 let cwd = Path::new(pane.cwd.as_deref()?);
                 let roots = roots?;
@@ -2616,6 +2637,45 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_recovery_restores_session_id_from_saved_launch_argv() {
+        let agy_pane = |argv: Vec<&str>, ssh: bool| {
+            let mut pane = crate::core::machine::PaneRecord::new(2);
+            pane.cwd = Some("/work".into());
+            pane.ssh_spec = ssh.then(|| {
+                Box::new(
+                    serde_json::from_value(json!({
+                        "host": "remote.example",
+                        "port": 22,
+                        "user": "dev",
+                        "auth_mode": "auto"
+                    }))
+                    .unwrap(),
+                )
+            });
+            pane.agent = Some(crate::core::machine::AgentFacts {
+                agent: CLIAgent::Antigravity,
+                session_id: None,
+                launch_argv: Some(argv.into_iter().map(str::to_string).collect()),
+                status: None,
+            });
+            pane
+        };
+
+        let mut panes = [
+            agy_pane(vec!["agy", "--conversation", "agy-restored-1"], false),
+            agy_pane(vec!["agy", "--continue"], false),
+            agy_pane(vec!["agy", "--conversation", "agy-ssh-1"], true),
+        ];
+        assert!(recover_codex_sessions(&mut panes, None));
+        assert_eq!(
+            panes[0].agent.as_ref().unwrap().session_id.as_deref(),
+            Some("agy-restored-1")
+        );
+        assert!(panes[1].agent.as_ref().unwrap().session_id.is_none());
+        assert!(panes[2].agent.as_ref().unwrap().session_id.is_none());
+    }
+
+    #[test]
     fn live_codex_titles_follow_renames_and_match_the_full_session_id() {
         let home = tempfile::tempdir().unwrap();
         let roots = Roots::under(home.path());
@@ -3036,6 +3096,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(session_title(&roots, &key), None);
+    }
+
+    #[test]
+    fn live_antigravity_titles_fall_back_to_preview_when_title_is_blank() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots::under(home.path());
+        let cli = home.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        let conn = rusqlite::Connection::open(cli.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO conversation_summaries VALUES
+                ('agy-named', 'Explicit Title', 'Fallback Preview'),
+                ('agy-preview', '   ', '  Fallback Preview  '),
+                ('agy-empty', '   ', '   ');",
+        )
+        .unwrap();
+
+        assert_eq!(
+            session_title(
+                &roots,
+                &SessionKey {
+                    agent: CLIAgent::Antigravity,
+                    id: "agy-named".into(),
+                },
+            )
+            .as_deref(),
+            Some("Explicit Title")
+        );
+        assert_eq!(
+            session_title(
+                &roots,
+                &SessionKey {
+                    agent: CLIAgent::Antigravity,
+                    id: "agy-preview".into(),
+                },
+            )
+            .as_deref(),
+            Some("Fallback Preview")
+        );
+        assert_eq!(
+            session_title(
+                &roots,
+                &SessionKey {
+                    agent: CLIAgent::Antigravity,
+                    id: "agy-empty".into(),
+                },
+            ),
+            None
+        );
     }
 
     #[test]

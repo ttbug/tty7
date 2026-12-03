@@ -447,15 +447,25 @@ impl CLIAgent {
         Some(tail.into_iter().map(String::from).collect())
     }
 
-    /// The session `argv` resumes, for the agents that name it with a
-    /// positional id after a `resume` subcommand — `codex resume <id>`, which
-    /// is also what a restore types. Codex reports nothing until the first
-    /// turn of a resumed session, so without this a restored pane holds no id
-    /// until then, and a second restore before that turn has nothing to
-    /// resume (#1260). `None` for `resume --last`, a bare `resume` picker, or
-    /// anything that is not an id.
+    /// The session `argv` resumes, for agents that name it on the command
+    /// line — `codex resume <id>`, `agy --conversation <id>`, which is also
+    /// what a restore types. Codex and Antigravity report nothing until the
+    /// first turn of a resumed session, so without this a restored pane holds
+    /// no id until then, and a second restore before that turn has nothing to
+    /// resume (#1260). `None` for `resume --last`, a bare `resume` picker,
+    /// `--continue`/`-c`, or anything that is not a valid id.
     pub fn resumed_session_id(self, argv: &[String]) -> Option<String> {
-        if !matches!(self, CLIAgent::Codex | CLIAgent::TraeCode | CLIAgent::Muse) {
+        let valid_id = |id: &str| {
+            !id.is_empty()
+                && !id.starts_with('-')
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        };
+        if !matches!(
+            self,
+            CLIAgent::Codex | CLIAgent::TraeCode | CLIAgent::Muse | CLIAgent::Antigravity
+        ) {
             return None;
         }
         let names_self = |token: &str| {
@@ -466,16 +476,29 @@ impl CLIAgent {
         let argv = &argv[argv.iter().take_while(|t| is_env_assignment(t)).count()..];
         let named = argv.iter().position(|t| names_self(t))?;
         let mut tail = argv[named + 1..].iter().map(String::as_str);
+        if self == CLIAgent::Antigravity {
+            let mut found = None;
+            while let Some(arg) = tail.next() {
+                if arg == "--" {
+                    break;
+                }
+                if arg == "--conversation" {
+                    let Some(id) = tail.next() else {
+                        found = None;
+                        break;
+                    };
+                    found = valid_id(id).then(|| id.to_string());
+                } else if let Some(id) = arg.strip_prefix("--conversation=") {
+                    found = valid_id(id).then(|| id.to_string());
+                }
+            }
+            return found;
+        }
         if tail.next() != Some("resume") {
             return None;
         }
         let id = tail.next()?;
-        (!id.is_empty()
-            && !id.starts_with('-')
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'))
-        .then(|| id.to_string())
+        valid_id(id).then(|| id.to_string())
     }
 
     /// What follows the agent's own name in `argv`, with everything that names
@@ -3897,5 +3920,73 @@ mod tests {
             std::ffi::OsStr::new("")
         ));
         assert!(!program_on_path("", &path));
+    }
+
+    #[test]
+    fn antigravity_resumed_session_id_parses_conversation_flag() {
+        assert_eq!(
+            CLIAgent::Antigravity
+                .resumed_session_id(&argv(&["agy", "--conversation", "conv-123_abc.1"]))
+                .as_deref(),
+            Some("conv-123_abc.1")
+        );
+        assert_eq!(
+            CLIAgent::Antigravity
+                .resumed_session_id(&argv(&[
+                    "FOO=1",
+                    "/usr/local/bin/agy",
+                    "--model",
+                    "gemini-3",
+                    "--conversation",
+                    "conv-99"
+                ]))
+                .as_deref(),
+            Some("conv-99")
+        );
+        assert_eq!(
+            CLIAgent::Antigravity
+                .resumed_session_id(&argv(&["agy", "--conversation=conv-eq-1"]))
+                .as_deref(),
+            Some("conv-eq-1")
+        );
+        assert_eq!(
+            CLIAgent::Antigravity
+                .resumed_session_id(&argv(&[
+                    "agy",
+                    "--conversation",
+                    "first",
+                    "--conversation=second",
+                ]))
+                .as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            CLIAgent::Antigravity
+                .resumed_session_id(&argv(&[
+                    "agy",
+                    "--conversation",
+                    "before-dash",
+                    "--",
+                    "--conversation",
+                    "after-dash",
+                ]))
+                .as_deref(),
+            Some("before-dash")
+        );
+        for rejected in [
+            vec!["agy", "--continue"],
+            vec!["agy", "-c"],
+            vec!["agy", "--conversation"],
+            vec!["agy", "--conversation", "--model"],
+            vec!["agy", "--conversation=bad;id"],
+            vec!["agy", "--conversation", "bad id"],
+            vec!["agy", "--", "--conversation", "after-only"],
+        ] {
+            assert_eq!(
+                CLIAgent::Antigravity.resumed_session_id(&argv(&rejected)),
+                None,
+                "should reject {rejected:?}"
+            );
+        }
     }
 }
