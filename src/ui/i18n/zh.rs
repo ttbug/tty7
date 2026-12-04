@@ -2151,6 +2151,17 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SidebarRecentShowLess => "收起",
         L10nKey::SidebarRecentNewTabHere => "在此目录新建终端",
         L10nKey::SidebarSessionsCount => "{n} 会话",
+        L10nKey::SidebarSessionsOverviewTooltip => "查看全部会话卡片总览",
+        L10nKey::OverviewTitle => "Mission Control.",
+        L10nKey::OverviewActiveSessions => "{n} 个活跃会话",
+        L10nKey::OverviewSubtitle => {
+            "多 Agent 实时终端快照 · 后台 PTY 零重排 · 点击任意卡片直达终端"
+        }
+        L10nKey::OverviewReturnButton => "返回当前终端",
+        L10nKey::OverviewEnterHint => "进入 ↵",
+        L10nKey::OverviewTabAsleep => "会话已休眠 · 点击唤醒",
+        L10nKey::OverviewTabConnecting => "正在连接终端…",
+        L10nKey::OverviewSplitCount => "{n} 分屏",
         L10nKey::SidebarRunningCount => "{n} 运行中",
         L10nKey::SidebarTimeJustNow => "刚刚",
         L10nKey::SidebarAgentReady => "就绪",

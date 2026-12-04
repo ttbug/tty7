@@ -2373,6 +2373,17 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SidebarRecentShowLess => "折りたたむ",
         L10nKey::SidebarRecentNewTabHere => "ここで新しいターミナルを開く",
         L10nKey::SidebarSessionsCount => "{n} セッション",
+        L10nKey::SidebarSessionsOverviewTooltip => "全セッションのカード一覧を表示",
+        L10nKey::OverviewTitle => "Mission Control.",
+        L10nKey::OverviewActiveSessions => "{n} 件のアクティブセッション",
+        L10nKey::OverviewSubtitle => {
+            "マルチ Agent リアルタイム端末スナップショット · 背景 PTY 再配置なし · カードをクリックして移動"
+        }
+        L10nKey::OverviewReturnButton => "現在の端末に戻る",
+        L10nKey::OverviewEnterHint => "開く ↵",
+        L10nKey::OverviewTabAsleep => "スリープ中 · クリックして復帰",
+        L10nKey::OverviewTabConnecting => "端末に接続中…",
+        L10nKey::OverviewSplitCount => "{n} 分割",
         L10nKey::SidebarRunningCount => "{n} 実行中",
         L10nKey::SidebarTimeJustNow => "今",
         L10nKey::SidebarAgentReady => "準備完了",

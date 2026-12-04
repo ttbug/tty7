@@ -1376,6 +1376,15 @@ l10n_keys! {
     SidebarRecentShowLess,
     SidebarRecentNewTabHere,
     SidebarSessionsCount,
+    SidebarSessionsOverviewTooltip,
+    OverviewTitle,
+    OverviewActiveSessions,
+    OverviewSubtitle,
+    OverviewReturnButton,
+    OverviewEnterHint,
+    OverviewTabAsleep,
+    OverviewTabConnecting,
+    OverviewSplitCount,
     SidebarRunningCount,
     SidebarTimeJustNow,
     SidebarAgentReady,
@@ -2201,6 +2210,8 @@ mod tests {
             L10nKey::PanelGitHubTitle,
             // The requested tab name is "Git Graph" in every locale.
             L10nKey::PanelGitGraphTitle,
+            // Brand heading matching the Mission Control overview design.
+            L10nKey::OverviewTitle,
             // Russian keeps this punctuation separator and product-name template.
             L10nKey::TrayAgentSep,
             L10nKey::TrayTooltipAgents,

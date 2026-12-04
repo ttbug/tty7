@@ -1124,6 +1124,8 @@ pub struct Tty7App {
     pub(crate) review_seq: u64,
     pub(crate) agent_wheel: Option<crate::ui::agent_wheel::AgentWheelState>,
     pub(crate) agent_wheel_gen: u64,
+    pub(crate) session_overview: Option<crate::ui::session_overview::SessionOverviewState>,
+    pub(crate) session_overview_gen: u64,
     pub(crate) maximized: Option<Entity<TerminalView>>,
     pub(crate) mod_hint_badges: bool,
     pub(crate) mod_hint_gen: u64,
@@ -1857,6 +1859,8 @@ impl Tty7App {
             review_seq: 0,
             agent_wheel: None,
             agent_wheel_gen: 0,
+            session_overview: None,
+            session_overview_gen: 0,
             maximized: None,
             mod_hint_badges: false,
             mod_hint_gen: 0,
@@ -5542,6 +5546,7 @@ impl Tty7App {
         if self.tabs.get(index).is_some_and(Tab::is_asleep) && !self.wake_tab(index, window, cx) {
             return;
         }
+        let closed_overview = self.session_overview.take().is_some();
         if index < self.tabs.len() && index != self.active {
             self.remember_active_pane(window, cx);
             // Zoom rides with its tab (#599): stash the outgoing tab's zoom
@@ -5571,6 +5576,9 @@ impl Tty7App {
                 self.focus_active(window, cx);
             }
             self.save_session(cx);
+            cx.notify();
+        } else if closed_overview {
+            self.focus_active(window, cx);
             cx.notify();
         }
     }
@@ -9998,6 +10006,35 @@ impl Render for Tty7App {
         let handoff_banner = self.render_handoff_banner(window, cx);
         let context_watermark_banner = self.render_context_watermark_banner(window, cx);
         let review_banner = self.render_review_banner(window, cx);
+        let sidebar_px = if rail { self.sidebar_width.get() } else { 0. };
+        let overview_w = self
+            .pane_area
+            .get()
+            .map(|b| b.size.width.as_f32())
+            .filter(|&w| w > 0.)
+            .unwrap_or_else(|| {
+                (window.viewport_size().width.as_f32() - sidebar_px - document_px - panel_px)
+                    .max(320.)
+            });
+        let overview_h = (window.viewport_size().height.as_f32()
+            - if spanning_title_bar.is_some() {
+                TITLE_BAR_HEIGHT
+            } else {
+                0.
+            })
+        .max(280.);
+        let overview_top_pad = if cfg!(target_os = "macos") && !rail {
+            36.
+        } else {
+            20.
+        };
+        let session_overview_overlay = self.render_session_overview_overlay(
+            overview_w,
+            overview_h,
+            overview_top_pad,
+            window,
+            cx,
+        );
         let terminal_column = div()
             .flex_1()
             .min_w_0()
@@ -10009,7 +10046,8 @@ impl Render for Tty7App {
             .when_some(context_watermark_banner, |this, banner| this.child(banner))
             .when_some(review_banner, |this, banner| this.child(banner))
             .child(body_area)
-            .children(column_overlays);
+            .children(column_overlays)
+            .when_some(session_overview_overlay, |this, el| this.child(el));
         let panel_row = div()
             .flex_1()
             .min_h_0()

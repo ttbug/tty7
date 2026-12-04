@@ -49,6 +49,7 @@ pub mod rounding;
 pub mod scm;
 pub mod scrollbar;
 pub mod search;
+pub mod session_overview;
 pub mod settings;
 pub mod settings_window;
 pub mod sftp;

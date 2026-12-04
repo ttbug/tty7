@@ -2616,6 +2616,266 @@ impl Element for TerminalElement {
     }
 }
 
+pub(crate) struct CachedPreviewGrid {
+    cols: usize,
+    rows: usize,
+    buf: Vec<RenderCell>,
+}
+
+pub(crate) type PreviewCache = std::rc::Rc<RefCell<HashMap<gpui::EntityId, CachedPreviewGrid>>>;
+
+pub(crate) fn new_preview_cache() -> PreviewCache {
+    std::rc::Rc::new(RefCell::new(HashMap::new()))
+}
+
+/// First grid row to paint inside a preview card so fresh shells stay anchored
+/// at row 0 while tall buffers keep the latest active output in view.
+pub(crate) fn preview_row_start(last_active_row: usize, vis_rows: usize) -> usize {
+    if vis_rows == 0 || last_active_row < vis_rows {
+        0
+    } else {
+        last_active_row + 1 - vis_rows
+    }
+}
+
+/// Crisp monospace preview font size fitted to card width and terminal columns.
+pub(crate) fn preview_font_size(
+    base_font_size: Pixels,
+    bounds_width: Pixels,
+    term_cols: usize,
+) -> Pixels {
+    let max_px = (base_font_size.as_f32() * 0.85).clamp(10.0, 12.5);
+    if term_cols > 0 && bounds_width.as_f32() > 0.0 {
+        let fit = bounds_width.as_f32() / (term_cols as f32 * 0.62);
+        px(fit.clamp(9.5, max_px))
+    } else {
+        px(max_px)
+    }
+}
+
+/// Read-only live terminal snapshot element for Mission Control cards.
+///
+/// Never resizes the PTY or mutates `TerminalView` layout/scrollback state.
+pub(crate) struct TerminalPreviewElement {
+    view: gpui::Entity<TerminalView>,
+    cache: PreviewCache,
+}
+
+impl TerminalPreviewElement {
+    pub(crate) fn new(view: gpui::Entity<TerminalView>, cache: PreviewCache) -> Self {
+        Self { view, cache }
+    }
+}
+
+pub(crate) struct TermPreviewLayout {
+    font_size: Pixels,
+    cell_width: Pixels,
+    line_height: Pixels,
+}
+
+impl IntoElement for TerminalPreviewElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for TerminalPreviewElement {
+    type RequestLayoutState = ();
+    type PrepaintState = TermPreviewLayout;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = Style {
+            size: size(relative(1.).into(), relative(1.).into()),
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (base_font_size, base_font, line_height_mul, term) = {
+            let view = self.view.read(cx);
+            (
+                view.font_size,
+                view.font.clone(),
+                view.line_height_mul,
+                view.terminal.term.clone(),
+            )
+        };
+        let term_cols = term.try_lock_unfair().map(|t| t.columns()).unwrap_or(80);
+        let font_size = preview_font_size(base_font_size, bounds.size.width, term_cols);
+
+        let sample = window.text_system().shape_line(
+            SharedString::new_static("M"),
+            font_size,
+            &[TextRun {
+                len: 1,
+                font: base_font,
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        let cell_width = sample.width.max(px(1.));
+        let line_height = px((font_size.as_f32() * line_height_mul).round()).max(px(1.));
+
+        TermPreviewLayout {
+            font_size,
+            cell_width,
+            line_height,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            return;
+        }
+        let vis_cols = (bounds.size.width.as_f32() / prepaint.cell_width.as_f32())
+            .floor()
+            .max(1.0) as usize;
+        let vis_rows = (bounds.size.height.as_f32() / prepaint.line_height.as_f32())
+            .floor()
+            .max(1.0) as usize;
+
+        let colors = PaintColors::resolve(cx.theme(), cx);
+        let (mut palette, base_font, bold_font, italic_font, term) = {
+            let view = self.view.read(cx);
+            (
+                view.terminal.palette,
+                view.font.clone(),
+                view.font_bold.clone(),
+                view.font_italic.clone(),
+                view.terminal.term.clone(),
+            )
+        };
+        if let Some(active) = cx.try_global::<crate::terminal::palette::ActivePalette>() {
+            palette[..16].copy_from_slice(&active.ansi16);
+        }
+
+        let entity_id = self.view.entity_id();
+        let buf = if let Some(term) = term.try_lock_unfair() {
+            let content = term.renderable_content();
+            let display_offset = content.display_offset as i32;
+            let term_rows = term.screen_lines();
+
+            let mut last_active_row = 0usize;
+            if !matches!(content.cursor.shape, CursorShape::Hidden) {
+                let cursor_row = content.cursor.point.line.0 + display_offset;
+                if cursor_row >= 0 && (cursor_row as usize) < term_rows {
+                    last_active_row = cursor_row as usize;
+                }
+            }
+
+            let mut cells = Vec::new();
+            for cell in content.display_iter {
+                let row = cell.point.line.0 + display_offset;
+                let col = cell.point.column.0;
+                if row < 0 || (row as usize) >= term_rows || col >= vis_cols {
+                    continue;
+                }
+                let row_u = row as usize;
+                let (_, bg_default) = resolve(cell.cell.bg, &palette, colors.fg_rgb, colors.bg_rgb);
+                let has_ink = (cell.cell.c != ' ' && cell.cell.c != '\0')
+                    || !bg_default
+                    || cell.cell.flags.contains(Flags::INVERSE);
+                if has_ink {
+                    last_active_row = last_active_row.max(row_u);
+                }
+                cells.push((
+                    row_u,
+                    col,
+                    snapshot_cell(cell.cell, cell.point, &palette, &colors, None),
+                ));
+            }
+
+            let row_start = preview_row_start(last_active_row, vis_rows);
+            let mut buf = vec![RenderCell::default(); vis_rows * vis_cols];
+            for (row_u, col, rc) in cells {
+                if row_u >= row_start && row_u < row_start + vis_rows {
+                    let dst_row = row_u - row_start;
+                    buf[dst_row * vis_cols + col] = rc;
+                }
+            }
+
+            self.cache.borrow_mut().insert(
+                entity_id,
+                CachedPreviewGrid {
+                    cols: vis_cols,
+                    rows: vis_rows,
+                    buf: buf.clone(),
+                },
+            );
+            buf
+        } else {
+            let cache = self.cache.borrow();
+            let Some(cached) = cache
+                .get(&entity_id)
+                .filter(|c| c.cols == vis_cols && c.rows == vis_rows)
+            else {
+                return;
+            };
+            cached.buf.clone()
+        };
+
+        let geom = CellGeom {
+            origin: bounds.origin,
+            cell_width: prepaint.cell_width,
+            line_height: prepaint.line_height,
+            cols: vis_cols,
+            rows: vis_rows,
+        };
+        let scale = window.scale_factor();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            paint_backgrounds(window, &geom, &buf);
+            paint_glyphs(
+                window,
+                cx,
+                &geom,
+                &buf,
+                prepaint.font_size,
+                &base_font,
+                bold_font.as_ref(),
+                italic_font.as_ref(),
+            );
+            paint_special_underlines(window, &geom, &buf, scale);
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CellGeom {
     pub(super) origin: Point<Pixels>,
@@ -5075,5 +5335,24 @@ mod tests {
             );
             assert!(segment_has_room_after(&row[..1], 0, 1, false));
         }
+    }
+
+    #[test]
+    fn preview_row_start_keeps_top_for_short_screens_and_tails_tall_output() {
+        assert_eq!(preview_row_start(0, 18), 0);
+        assert_eq!(preview_row_start(5, 18), 0);
+        assert_eq!(preview_row_start(17, 18), 0);
+        assert_eq!(preview_row_start(18, 18), 1);
+        assert_eq!(preview_row_start(35, 18), 18);
+        assert_eq!(preview_row_start(10, 0), 0);
+    }
+
+    #[test]
+    fn preview_font_size_fits_card_width_and_clamps_bounds() {
+        assert!((preview_font_size(px(14.), px(500.), 80).as_f32() - 10.08).abs() < 0.02);
+        assert!((preview_font_size(px(14.), px(900.), 80).as_f32() - 11.9).abs() < 0.01);
+        assert_eq!(preview_font_size(px(14.), px(260.), 120), px(9.5));
+        assert_eq!(preview_font_size(px(18.), px(1200.), 80), px(12.5));
+        assert_eq!(preview_font_size(px(10.), px(1200.), 0), px(10.0));
     }
 }

@@ -1102,10 +1102,37 @@ impl Tty7App {
                                     .child(display_projects.to_string()),
                             ),
                     )
-                    .child(div().child(t_fmt(
-                        L10nKey::SidebarSessionsCount,
-                        &[("n", &self.tabs.len().to_string())],
-                    ))),
+                    .child({
+                        let active_overview = self.session_overview.is_some();
+                        let muted = cx.theme().muted_foreground;
+                        let fg = cx.theme().foreground;
+                        div()
+                            .id("sidebar-sessions-count")
+                            .debug_selector(|| "sidebar-sessions-count".into())
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(active_overview, |el| {
+                                el.bg(muted.opacity(0.18)).text_color(fg)
+                            })
+                            .hover(move |s| s.bg(muted.opacity(0.14)).text_color(fg))
+                            .tooltip(|window, cx| {
+                                gpui_component::tooltip::Tooltip::new(t(
+                                    L10nKey::SidebarSessionsOverviewTooltip,
+                                ))
+                                .build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_session_overview(window, cx);
+                            }))
+                            .child(t_fmt(
+                                L10nKey::SidebarSessionsCount,
+                                &[("n", &self.tabs.len().to_string())],
+                            ))
+                    }),
             );
 
         // A search outranks a fold. Typing something that matches a row inside
@@ -4673,6 +4700,20 @@ impl Tty7App {
         sidebar_sections(&keys, &self.sidebar_groups)
             .into_iter()
             .flat_map(|s| s.tabs)
+            .collect()
+    }
+
+    pub(crate) fn visual_tabs_with_project(&self, cx: &gpui::App) -> Vec<(usize, Option<String>)> {
+        if cx.global::<Config>().tab_bar_position != crate::core::config::TabBarPosition::Left {
+            return (0..self.tabs.len()).map(|i| (i, None)).collect();
+        }
+        let keys = self.sidebar_group_keys(cx);
+        sidebar_sections(&keys, &self.sidebar_groups)
+            .into_iter()
+            .flat_map(|s| {
+                let name = s.name;
+                s.tabs.into_iter().map(move |idx| (idx, name.clone()))
+            })
             .collect()
     }
 

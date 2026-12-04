@@ -2302,6 +2302,17 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SidebarRecentShowLess => "Show less",
         L10nKey::SidebarRecentNewTabHere => "New Terminal Here",
         L10nKey::SidebarSessionsCount => "{n} sessions",
+        L10nKey::SidebarSessionsOverviewTooltip => "View all sessions overview",
+        L10nKey::OverviewTitle => "Mission Control.",
+        L10nKey::OverviewActiveSessions => "{n} active sessions",
+        L10nKey::OverviewSubtitle => {
+            "Live multi-agent terminal snapshots · Zero background PTY reflow · Click any card to jump in"
+        }
+        L10nKey::OverviewReturnButton => "Return to Terminal",
+        L10nKey::OverviewEnterHint => "Enter ↵",
+        L10nKey::OverviewTabAsleep => "Session asleep · Click to wake",
+        L10nKey::OverviewTabConnecting => "Connecting terminal…",
+        L10nKey::OverviewSplitCount => "{n} panes",
         L10nKey::SidebarRunningCount => "{n} running",
         L10nKey::SidebarTimeJustNow => "now",
         L10nKey::SidebarAgentReady => "Ready",

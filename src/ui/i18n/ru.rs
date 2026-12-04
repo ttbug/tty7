@@ -1835,6 +1835,17 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SidebarRecentShowLess => "Свернуть",
         L10nKey::SidebarRecentNewTabHere => "Новый терминал здесь",
         L10nKey::SidebarSessionsCount => "{n} сеансов",
+        L10nKey::SidebarSessionsOverviewTooltip => "Открыть обзор всех сеансов",
+        L10nKey::OverviewTitle => "Mission Control.",
+        L10nKey::OverviewActiveSessions => "{n} активных сеансов",
+        L10nKey::OverviewSubtitle => {
+            "Живые снимки терминалов агентов · Без перерисовки фоновых PTY · Нажмите на карточку для перехода"
+        }
+        L10nKey::OverviewReturnButton => "Вернуться к терминалу",
+        L10nKey::OverviewEnterHint => "Открыть ↵",
+        L10nKey::OverviewTabAsleep => "Сеанс в сне · Нажмите, чтобы разбудить",
+        L10nKey::OverviewTabConnecting => "Подключение терминала…",
+        L10nKey::OverviewSplitCount => "{n} панелей",
         L10nKey::SidebarRunningCount => "{n} активных",
         L10nKey::SidebarTimeJustNow => "сейчас",
         L10nKey::SidebarAgentReady => "Готово",
