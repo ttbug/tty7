@@ -350,6 +350,24 @@ const TRANSCRIPT_POLL: std::time::Duration = std::time::Duration::from_millis(40
 /// Worked out here, in the hook, because the hook runs where the agent runs —
 /// on a remote host its transcript and settings are only readable there.
 fn claude_readout(event: &str, payload: &serde_json::Value, body: &mut serde_json::Value) {
+    claude_readout_with_sources(
+        event,
+        payload,
+        body,
+        claude_model_catalogs,
+        claude_settings,
+        |key| std::env::var(key).ok(),
+    );
+}
+
+fn claude_readout_with_sources(
+    event: &str,
+    payload: &serde_json::Value,
+    body: &mut serde_json::Value,
+    load_catalogs: impl Fn() -> Vec<serde_json::Value>,
+    load_settings: impl Fn() -> serde_json::Value,
+    env: impl Fn(&str) -> Option<String>,
+) {
     let str_of = |v: Option<&serde_json::Value>| {
         v.and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
@@ -382,9 +400,9 @@ fn claude_readout(event: &str, payload: &serde_json::Value, body: &mut serde_jso
     }
 
     let catalogs = std::cell::OnceCell::new();
-    let get_catalogs = || catalogs.get_or_init(claude_model_catalogs);
+    let get_catalogs = || catalogs.get_or_init(&load_catalogs);
     let settings = std::cell::OnceCell::new();
-    let get_settings = || settings.get_or_init(claude_settings);
+    let get_settings = || settings.get_or_init(&load_settings);
 
     // Claude says the level it is running at, when it says it — and at the
     // end of a turn it says it whenever the model takes one, so a finished
@@ -398,8 +416,7 @@ fn claude_readout(event: &str, payload: &serde_json::Value, body: &mut serde_jso
         if event == "stop" || catalog_says_no_effort(get_catalogs(), model) {
             return Some(String::new());
         }
-        std::env::var("CLAUDE_CODE_EFFORT_LEVEL")
-            .ok()
+        env("CLAUDE_CODE_EFFORT_LEVEL")
             .filter(|e| !e.is_empty())
             .or_else(|| configured_effort(get_settings(), Some(model)))
     });
@@ -421,9 +438,7 @@ fn claude_readout(event: &str, payload: &serde_json::Value, body: &mut serde_jso
         });
         if let Some(used) = used {
             let settings_model = str_of(get_settings().get("model"));
-            let env_model = std::env::var("ANTHROPIC_MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let env_model = env("ANTHROPIC_MODEL").filter(|s| !s.trim().is_empty());
             let mut candidates: Vec<&str> = Vec::new();
             for c in [
                 payload_model.as_deref(),
@@ -890,17 +905,20 @@ fn claude_context_window(
     candidates: &[&str],
     used_tokens: u64,
 ) -> Option<u64> {
-    if candidates
-        .iter()
-        .any(|c| c.to_ascii_lowercase().contains("[1m]"))
-    {
-        return Some(1_000_000);
-    }
     let primary = candidates.first().copied()?.trim();
     if primary.is_empty() {
         return None;
     }
     let base_model = primary.trim_end_matches("[1m]");
+    // Settings/environment may describe another model than the reply did.
+    // Only a matching model's variant can refine its context window.
+    let primary_lower = primary.to_ascii_lowercase();
+    let primary_base = primary_lower.trim_end_matches("[1m]");
+    if candidates.iter().any(|candidate| {
+        candidate.trim().to_ascii_lowercase().strip_suffix("[1m]") == Some(primary_base)
+    }) {
+        return Some(1_000_000);
+    }
     for entry in catalogs
         .iter()
         .filter_map(|c| c.pointer("/catalog/config/models")?.as_array())
@@ -4308,47 +4326,41 @@ model_reasoning_effort = "low"
         )
         .unwrap();
 
-        let stop_seq = build_hook_sequence(
-            "claude",
+        // Keep this test independent of the user's settings, cached model
+        // catalogs and environment, without changing process-wide variables.
+        let readout = |event: &str, payload: serde_json::Value| {
+            let mut body = serde_json::json!({"agent": "claude", "event": event});
+            claude_readout_with_sources(
+                event,
+                &payload,
+                &mut body,
+                Vec::new,
+                || serde_json::json!({}),
+                |_| None,
+            );
+            crate::core::cli_agent::parse_agent_event_body(body.to_string().as_bytes()).unwrap()
+        };
+        let stop_ev = readout(
             "stop",
-            &serde_json::json!({
+            serde_json::json!({
                 "session_id": "c-1",
                 "transcript_path": transcript,
                 "last_assistant_message": "All set.",
                 "prompt_id": "p1",
-            })
-            .to_string(),
+            }),
         );
-        let stop_ev = crate::core::cli_agent::parse_agent_event(
-            stop_seq
-                .strip_prefix(b"\x1b]")
-                .unwrap()
-                .strip_suffix(b"\x07")
-                .unwrap(),
-        )
-        .unwrap();
         assert_eq!(stop_ev.readout.context_used_tokens, Some(162_000));
         assert_eq!(stop_ev.readout.context_window_tokens, Some(200_000));
         assert_eq!(stop_ev.readout.context_usage_percent(), Some(81));
 
         // tool-complete reads usage without leaking model onto pre-reply readout.
-        let tool_seq = build_hook_sequence(
-            "claude",
+        let tool_ev = readout(
             "tool-complete",
-            &serde_json::json!({
+            serde_json::json!({
                 "session_id": "c-1",
                 "transcript_path": transcript,
-            })
-            .to_string(),
+            }),
         );
-        let tool_ev = crate::core::cli_agent::parse_agent_event(
-            tool_seq
-                .strip_prefix(b"\x1b]")
-                .unwrap()
-                .strip_suffix(b"\x07")
-                .unwrap(),
-        )
-        .unwrap();
         assert_eq!(tool_ev.readout.model, None);
         assert_eq!(tool_ev.readout.context_used_tokens, Some(162_000));
         assert_eq!(tool_ev.readout.context_window_tokens, Some(200_000));
@@ -4387,6 +4399,26 @@ model_reasoning_effort = "low"
         assert_eq!(
             claude_context_window(&[], &["my-local-proxy-model"], 10_000),
             None
+        );
+    }
+
+    #[test]
+    fn claude_context_window_does_not_take_1m_from_another_model() {
+        assert_eq!(
+            claude_context_window(&[], &["claude-haiku-4-5", "claude-opus-4-6[1m]"], 10_000),
+            Some(200_000),
+        );
+        assert_eq!(
+            claude_context_window(
+                &[],
+                &["my-local-proxy-model", "claude-opus-4-6[1m]"],
+                10_000,
+            ),
+            None,
+        );
+        assert_eq!(
+            claude_context_window(&[], &["claude-opus-4-6", "claude-opus-4-6[1m]"], 10_000),
+            Some(1_000_000),
         );
     }
 

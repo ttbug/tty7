@@ -11614,6 +11614,7 @@ mod gpui_tests {
         let report = |status: AgentStatus, daemon: &mut Stream| {
             DaemonMsg::AgentStatus(Some(AgentSessionState {
                 status,
+                program_status: None,
                 message: None,
                 session_id: Some("sid-abc".into()),
                 launch_argv: Some(vec!["claude".into()]),
@@ -11674,6 +11675,7 @@ mod gpui_tests {
 
         DaemonMsg::AgentStatus(Some(AgentSessionState {
             status: AgentStatus::Idle,
+            program_status: None,
             message: None,
             session_id: Some("sid-abc".into()),
             launch_argv: Some(vec!["claude".into()]),
@@ -11745,6 +11747,7 @@ mod gpui_tests {
 
         let state = AgentSessionState {
             status,
+            program_status: None,
             message: None,
             session_id: Some("sid-abc".into()),
             launch_argv: Some(vec!["claude".into()]),
@@ -12235,6 +12238,7 @@ mod gpui_tests {
             status: AgentStatus::Working,
             message: None,
             session_id: Some("sid-wt".into()),
+            program_status: None,
             launch_argv: Some(vec!["claude".into()]),
             rich: true,
             cwd: Some(working_in.clone()),

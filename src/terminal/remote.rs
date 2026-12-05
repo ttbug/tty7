@@ -7132,6 +7132,7 @@ mod tests {
         let report = |status, daemon: &mut UnixStream| {
             DaemonMsg::AgentStatus(Some(AgentSessionState {
                 status,
+                program_status: None,
                 message: None,
                 session_id: Some("sid-1".into()),
                 launch_argv: None,
@@ -7197,6 +7198,7 @@ mod tests {
             .unwrap();
         DaemonMsg::AgentStatus(Some(AgentSessionState {
             status: AgentStatus::Done,
+            program_status: None,
             message: None,
             session_id: Some("sid-1".into()),
             launch_argv: None,
@@ -7251,6 +7253,7 @@ mod tests {
 
         DaemonMsg::AgentStatus(Some(AgentSessionState {
             status: AgentStatus::Waiting,
+            program_status: None,
             message: Some("Claude needs your permission".into()),
             session_id: Some("sid-1".into()),
             launch_argv: None,

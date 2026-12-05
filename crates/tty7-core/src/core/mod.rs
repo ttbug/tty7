@@ -21,6 +21,7 @@ pub mod paste;
 pub mod path_spelling;
 pub mod pending_prompt;
 pub mod proc;
+pub mod program_status;
 pub mod review;
 pub mod session;
 pub mod shell_quote;

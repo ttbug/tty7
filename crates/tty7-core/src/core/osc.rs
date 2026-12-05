@@ -2,6 +2,11 @@ use base64::Engine as _;
 
 const MAX_PAYLOAD: usize = 8192;
 
+pub enum Control<'a> {
+    Payload(&'a [u8]),
+    Reset,
+}
+
 pub struct OscTokenizer {
     ids: &'static [&'static [u8]],
     buf: Vec<u8>,
@@ -38,6 +43,19 @@ impl OscTokenizer {
     /// left behind. A payload split across two feeds is reported against the
     /// batch its terminator landed in.
     pub fn feed_at(&mut self, bytes: &[u8], mut on_payload: impl FnMut(usize, &[u8])) {
+        self.feed_controls_at(bytes, |at, control| {
+            if let Control::Payload(payload) = control {
+                on_payload(at, payload);
+            }
+        });
+    }
+
+    /// Also exposes RIS, in stream order with OSC reports.
+    pub fn feed_controls_at(
+        &mut self,
+        bytes: &[u8],
+        mut on_control: impl FnMut(usize, Control<'_>),
+    ) {
         let mut i = 0;
         while i < bytes.len() {
             match self.state {
@@ -72,10 +90,14 @@ impl OscTokenizer {
                         self.state = State::Osc;
                     }
                     0x1b => {}
+                    b'c' => {
+                        on_control(i + 1, Control::Reset);
+                        self.state = State::Ground;
+                    }
                     _ => self.state = State::Ground,
                 },
                 State::Osc => match b {
-                    0x07 => self.finish(i + 1, &mut on_payload),
+                    0x07 => self.finish(i + 1, &mut on_control),
                     0x1b => self.state = State::OscEsc,
                     _ => {
                         self.buf.push(b);
@@ -86,7 +108,7 @@ impl OscTokenizer {
                     }
                 },
                 State::OscEsc => match b {
-                    b'\\' => self.finish(i + 1, &mut on_payload),
+                    b'\\' => self.finish(i + 1, &mut on_control),
                     0x1b => {}
                     b']' => {
                         self.buf.clear();
@@ -118,8 +140,8 @@ impl OscTokenizer {
         }
     }
 
-    fn finish(&mut self, at: usize, on_payload: &mut impl FnMut(usize, &[u8])) {
-        on_payload(at, &self.buf);
+    fn finish(&mut self, at: usize, on_control: &mut impl FnMut(usize, Control<'_>)) {
+        on_control(at, Control::Payload(&self.buf));
         self.buf.clear();
         self.state = State::Ground;
     }

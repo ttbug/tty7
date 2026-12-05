@@ -1184,6 +1184,10 @@ pub enum AgentStatus {
 pub struct AgentSessionState {
     #[serde(default = "AgentSessionState::default_status")]
     pub status: AgentStatus,
+    /// The selected OSC 7501 record. `error` is retained here while the
+    /// existing four-state UI treats both successful and failed tasks as Done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<super::program_status::Report>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]

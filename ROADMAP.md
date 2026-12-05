@@ -4,8 +4,12 @@
 
 侧边栏视觉与信息层级重构，完善圆弧连线、Agent 状态动效与当前会话标题。
 
+Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，真实 Agent 与 SSH 端到端验收待完成。
+
 ## 已完成
 
+- 2026-12-05 修复 core 两项既有测试失败：将 Claude readout 的模型目录、设置与环境读取作为可注入来源，原上下文用量测试使用固定输入，不再受本机 `[1m]` 配置影响，也不修改进程级环境；同时修复另一模型的 `[1m]` 配置错误扩大当前模型上下文窗口的问题，保留同模型百万窗口变体支持，新增回归先复现后修复。为 `AgentSessions` 按目录与按完整会话 ID 查询补齐各 20 秒的 deadline 断言。完整 core 测试 1883 passed／0 failed／4 ignored／0 filtered，GUI／server／CLI 测试代码编译、强制百万模型环境下的隔离测试、格式与差异检查通过；未修改个人配置或增加依赖。
+- 2026-12-05 Agent 状态接入 Program Status Protocol（OSC 7501，revision 0.4）：新增 `core/program_status.rs` 校验字段、Base64／UTF-8／控制字符、长度与记录数量上限，维护根／子记录、应用继承及子树清除；daemon 在转发终端输出前响应能力探测，按流顺序处理状态、Hook、shell 边界与 RIS。当前运行实例收到可归属的有效报告后，状态由 OSC 主导，Hook 继续补充 session、模型、上下文与匹配的根记录审批内容；未上报的实例沿用 Hook，`clear` 不复活旧 Hook 状态，静默超时与中断推断不覆盖 OSC，退出／新命令／前台进程切换重置来源，daemon handoff 保留记录与来源。子记录等待／运行优先于根记录完成；`error` 原值保留于可选 `AgentSessionState.program_status`，现有四态 UI 暂映射为 `Done`。新增 18 项协议与链路测试，core 回归 1880 passed／0 failed／4 ignored／2 filtered（仅排除在未修改 HEAD 独立复现的两项既有失败），GUI／server／CLI 测试代码编译、格式与差异检查通过。未新增依赖、未改 Hook 安装配置，真实 Agent 与 SSH 运行验收待完成。
 - 2026-12-04 10:02 Apple Silicon DMG 本地构建（含工作区未提交改动 `src/ui/app.rs` 与 `src/ui/session_overview.rs` 于 09:49 更新，即 Mission Control 布局与标题优化）：release（5m52s）与 updater（9.70s）构建通过；产物在 `dist/local-20261204-build-100147/`，DMG 38930090 bytes，SHA-256 `8a734f6bf4c46f0c4e4618993fe4598837375b90595aa870f9b0b5c58142071b`，ZIP 34031399 bytes，SHA-256 `aaad541c1091ba168c33c0fa93d3532919597f94d584bffc4e9aed35705344bb`。DMG CRC、只读挂载、Applications 入口、版本 26.10.0、ad-hoc 严格签名、三个 thin arm64 可执行文件与 release UUID 逐一一致、ZIP 完整性均通过；未公证，仅供本机测试，上一轮产物保留在 `dist/local-20261204-build-094138/`，真实桌面操作待验收。
 - 2026-12-04 09:51 优化 Mission Control 会话卡片总览布局与标题：将 `render_session_overview_overlay` 从窗口根节点移入右侧终端列 `terminal_column`（保留左侧边栏完整可见与交互，并在 `Tty7App::activate` 切换会话或点击侧边栏当前会话时自动收起总览并恢复终端焦点）；将 `overview_columns` 与新增 `overview_card_height` 改为同时按卡片数量与右侧终端区宽高自适应排布（1 卡片居中、2／4 卡片 2 列、3／5--6 卡片宽区 3 列、7+ 卡片超宽 4 列）；并将卡片头部标题改为直接复用侧边栏同源的真实会话名称（`full_tab_label` + `agent_task_summary`，去掉拼接前缀）。`terminal::element::`、`ui::session_overview::`、`ui::tab_sidebar::` 与 `ui::i18n::` 共 201 项测试、`cargo check -p tty7 --tests --offline`、`cargo fmt --check` 与 `git diff --check` 全部通过；真实桌面视觉效果待实机验收。
 - 2026-12-04 09:42 Apple Silicon DMG 本地构建（含工作区未提交改动：`src/terminal/element.rs`、`src/ui/session_overview.rs`、`src/ui/tab_sidebar.rs`、`src/ui/app.rs`、`src/ui/mod.rs`、四语 i18n 与 `ROADMAP.md`）：release（6m04s）与 updater（11.05s）构建通过；产物在 `dist/local-20261204-build-094138/`，DMG 38911992 bytes，SHA-256 `7d543e8dd150a20d9d19841160ef935db814b93d32cb091af5bdd911dc15291d`，ZIP 34028629 bytes，SHA-256 `300a5ea941881077a94026ae099dae422620c03d578d916602d2f72f4e142245`。DMG CRC、只读挂载、Applications 入口、版本 26.10.0、ad-hoc 严格签名、三个 thin arm64 可执行文件与 release UUID 逐一一致、ZIP 完整性均通过；未公证，仅供本机测试，旧产物已归档至 `/tmp/tty7-dist-preserve-20261204-093710`，真实桌面操作待验收。
@@ -123,6 +127,7 @@
 
 ## 进行中
 
+- OSC 7501 的真实 Claude Code、Codex 本地与 SSH 端到端验收待完成；已覆盖模拟 PTY 读取线程中的分片能力探测与 DA1 回复顺序、Hook 混合流、同类 Agent 重启、远程命令边界、子记录及 daemon handoff。尚未重新打包、替换已安装应用或完成 Linux／Windows 运行验证。
 - 侧栏审查修复的深色／浅色 × 不透明／macOS 透明毛玻璃四组桌面验收待完成。已使用 `/tmp/tty7-sidebar-review-88137a55/` 独立配置构建并启动本次代码，取得深色不透明初始截图；后续桌面控制返回 `noWindowsAvailable`，无法完成主题切换、悬停及空分组验收，未据此认定视觉通过。未替换已安装应用或重新生成 DMG。
 - 审批状态恢复的真实桌面与 SSH 联调待确认，未重新打包或替换已安装应用。Codex 观察器需要可连接的本地 App Server 与 `app-server proxy`；旧版本、不兼容连接、超过观察时限或过快审批导致未捕获等待时，保留原 Hook 更新路径。Claude 尚无通用审批完成 Hook，本轮仅补齐失败路径，成功工具执行期间仍可能显示等待。
 - Agent 当前会话标题的真实桌面与 SSH 联调待确认；本轮未重新打包 DMG／ZIP。远程定向读取通过兼容的可选请求字段接入；旧 server 忽略该字段时仍按完整 ID 过滤结果，但受其历史列表数量限制。普通 SSH／WSL Shell 内的嵌套远程会话不借用宿主机标题，暂回退工作目录。
@@ -138,10 +143,12 @@
 
 ## 阻塞
 
-- 无。
+- 无。此前在 HEAD `0fb1808e` 隔离副本复现的两项 core 测试失败已修复，当前全量测试通过；真实 Agent 与 SSH 验收仍列于「进行中」。
 
 ## 最近验证
 
+- 2026-12-05 core 既有失败修复：新增 `claude_context_window_does_not_take_1m_from_another_model` 回归先复现 Haiku 被另一模型的 `[1m]` 配置推断为 1000000 窗口，再修复；与原上下文测试、deadline 测试共 3 项专项通过。沙箱外 `cargo test -p tty7-core --offline --quiet` 为 1883 passed／0 failed／4 ignored／0 filtered，未跳过两项原失败；以 `ANTHROPIC_MODEL=claude-opus-4-6[1m]` 与 `CLAUDE_CODE_EFFORT_LEVEL=high` 启动单独测试进程，固定来源的原上下文测试仍通过。`cargo check -p tty7 -p tty7-server -p tty7-cli --tests --offline`、`cargo fmt --check`、`git diff --check` 通过；保留既有依赖未来兼容性提示。
+- 2026-12-05 OSC 7501：新增协议测试 5 项、pane／handoff 专项测试 13 项；沙箱外 `cargo test -p tty7-core --offline --quiet -- --skip core::agent_hooks::tests::claude_context_usage_extracts_tokens_and_resolves_window --skip daemon::control::tests::deadlines_match_the_contract_table` 为 1880 passed／0 failed／4 ignored／2 filtered。此前不跳过的全量测试为 1879 passed／2 failed／4 ignored（尚未添加最后一项远程切换回归），两项失败在 `/tmp/tty7-osc7501-baseline.9woZdl/` 未修改 HEAD 副本以精确测试名复现，断言值一致。`cargo check -p tty7 -p tty7-server -p tty7-cli --tests --offline`、`cargo fmt --check` 与 `git diff --check` 通过；保留既有依赖未来兼容性提示。真实 Agent／桌面／SSH 运行验收仍待完成。
 - 2026-12-04 09:51 Mission Control 右侧终端区总览与标题优化：`cargo test --bin tty7-app --offline -- terminal::element:: ui::session_overview:: ui::tab_sidebar:: ui::i18n::`（沙箱外链接运行，201 passed／0 failed，含更新后的 `overview_columns_scales_with_viewport_and_card_count`、新增 `overview_card_height_adapts_to_row_count` 及校验左侧边栏不被遮挡、卡片显示真实会话名、点击侧边栏行收起总览的 GPUI 集成回归）、`cargo check -p tty7 --tests --offline`、`cargo fmt --check` 与 `git diff --check` 全部通过（保留既有链接器 unwind 与依赖未来兼容性提示）。真实桌面视觉效果待实机验收。
 - 2026-12-04 09:31 Mission Control 会话卡片总览：`cargo test --bin tty7-app --offline -- terminal::element:: ui::session_overview:: ui::tab_sidebar:: ui::i18n::`（沙箱外链接运行，200 passed／0 failed，含新增 `preview_font_size_fits_card_width_and_clamps_bounds`、`preview_row_start_keeps_top_for_short_screens_and_tails_tall_output`、3 项 `session_overview` 单元测试与 `clicking_sidebar_sessions_count_opens_overview_and_activates_card_without_resizing_pty` GPUI 集成回归）、`cargo check -p tty7 --tests --offline`、`cargo fmt --check` 与 `git diff --check` 全部通过（保留既有链接器 unwind 与依赖未来兼容性提示）。真实桌面视觉效果与实时刷新观感待实机验收。
 - 2026-12-03 18:05 DMG／ZIP 封装验证（含审查结论回传与侧边栏脉冲共 4 个源文件改动）：`cargo build --release --locked --offline --target aarch64-apple-darwin` 与启用 `updater` 的独立构建通过；`hdiutil verify` 为 VALID，只读挂载含 `tty7.app` 与 `Applications` 入口，`plutil` 版本 26.10.0，`codesign --verify --deep --strict` 通过（adhoc），三个可执行文件 `lipo -archs` 均为 arm64 且 `dwarfdump --uuid` 与 release 产物逐一一致（`A1082242-F8F2-3F3B-B274-9BB51E26CCAF`、`FBBE572D-3881-34CA-9653-2D2D0E854190`、`5915BFB7-23DE-3EE6-859F-B541549AB1FB`），`unzip -tq` 无损坏，挂载已卸载；打包前后源文件哈希校验一致。未公证，本机桌面验收未执行。

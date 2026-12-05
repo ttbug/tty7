@@ -15,6 +15,7 @@ use crate::core::clipboard::{
 };
 use crate::core::kitty_graphics::{GraphicsSniffer, Segment, Sniffed};
 use crate::core::osc::OscTokenizer;
+use crate::core::program_status::{self, Records as ProgramRecords};
 use crate::core::term_modes::{Query, TerminalModes};
 use crate::daemon::protocol::{
     AuthResponse, DaemonMsg, LeaseRequest, MAX_FRAME, NativeSshSpec, PaneInfo, RemoteContext,
@@ -820,6 +821,7 @@ struct PaneState {
     agent_argv: Option<Vec<String>>,
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     agent_clock: AgentClock,
+    program_status: ProgramRecords,
     alive: bool,
     exit_code: Option<i32>,
     /// When a reattach last made the program on this pane repaint; see
@@ -1458,6 +1460,7 @@ pub struct Carried {
     pub agent: Option<crate::core::cli_agent::CLIAgent>,
     pub agent_argv: Option<Vec<String>>,
     pub agent_session: Option<crate::core::cli_agent::AgentSessionState>,
+    pub program_status: ProgramRecords,
     /// The modes the ring dropped off its front, as bytes that switch them
     /// back on. A program sets them once at startup, so after an `exec` a
     /// long-running TUI would otherwise lose its alternate screen, mouse, 2031
@@ -1897,6 +1900,7 @@ impl DaemonPane {
                 agent_session: None,
                 agent_argv: None,
                 agent_clock: AgentClock::default(),
+                program_status: ProgramRecords::default(),
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
@@ -2052,6 +2056,7 @@ impl DaemonPane {
             agent: st.agent,
             agent_argv: st.agent_argv.clone(),
             agent_session: st.agent_session.clone(),
+            program_status: st.program_status.clone(),
             head_modes: st.ring.head_modes.restore_bytes(),
         })
     }
@@ -2135,6 +2140,7 @@ impl DaemonPane {
                 agent_session: carried.agent_session,
                 agent_argv: carried.agent_argv,
                 agent_clock: AgentClock::default(),
+                program_status: carried.program_status,
                 alive: true,
                 exit_code: None,
                 last_redraw_nudge: None,
@@ -2201,6 +2207,7 @@ impl DaemonPane {
             agent_session: None,
             agent_argv: None,
             agent_clock: AgentClock::default(),
+            program_status: ProgramRecords::default(),
             alive: true,
             exit_code: None,
             last_redraw_nudge: None,
@@ -2388,6 +2395,9 @@ impl DaemonPane {
                             // Sniff first (cheap, over the same bytes); collect any
                             // cwd/prompt change to emit while we hold the lock.
                             let mut signals = sniffer.feed(bytes);
+                            // Answer before forwarding DA1 to an attached
+                            // emulator: agents use its reply as a probe fence.
+                            answer_program_queries(&writer, signals.program_queries);
 
                             // `any` first: `foreground_running` is a syscall,
                             // and most reads carry no prompt mark at all.
@@ -2421,6 +2431,8 @@ impl DaemonPane {
                             // printed.
                             let group = foreground_group();
                             let group_changed = group != last_group;
+                            let instance_changed = group_changed && last_group.is_some();
+                            let returned_to_shell = instance_changed && !foreground_running();
                             last_group = group;
                             let poll_now = back_at_prompt
                                 || group_changed
@@ -2445,6 +2457,7 @@ impl DaemonPane {
 
                             let tr1 = trace.then(std::time::Instant::now);
                             let may_change_facts = signals.cwd.is_some()
+                                || instance_changed
                                 || signals.title.is_some()
                                 || !signals.agent_events.is_empty()
                                 || signals.notification.is_some()
@@ -2458,6 +2471,20 @@ impl DaemonPane {
                                 signals.shell.iter().any(|s| s.mark_at_prompt);
                             let mut st = state.lock().unwrap();
                             let facts_before = may_change_facts.then(|| observed_facts(&st));
+                            if instance_changed {
+                                if returned_to_shell {
+                                    finish_program_instance(&mut st);
+                                } else {
+                                    reset_program_instance(&mut st);
+                                }
+                            }
+                            if let Some(agent) = agent
+                                && (agent.is_some()
+                                    || (st.remote.is_none()
+                                        && (!st.program_status.authoritative || back_at_prompt)))
+                            {
+                                apply_agent(&mut st, agent);
+                            }
                             record_output(&mut st, bytes);
                             fan_out_output(&mut st, bytes, frames, &gate);
                             let owed = detached_queries(&mut st);
@@ -2471,9 +2498,6 @@ impl DaemonPane {
                             // must stop us honoring host-local object names. Cheap
                             // and only meaningful when a probe follows.
                             graphics.set_local(st.remote.is_none());
-                            if let Some(agent) = agent {
-                                apply_agent(&mut st, agent);
-                            }
                             apply_probed_cwd(&mut st, probed_cwd);
                             if let Some(tr1) = tr1 {
                                 tr_disp_t += tr1.elapsed();
@@ -3779,7 +3803,222 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
             },
         );
     }
-    apply_agent_signals(st, signals.agent_events, signals.notification);
+    let mut hooks = Vec::new();
+    for signal in signals.agent_events {
+        if let AgentSignal::Hook(event) = signal {
+            hooks.push(event);
+            continue;
+        }
+        apply_agent_signals(st, std::mem::take(&mut hooks), None);
+        match signal {
+            AgentSignal::Hook(_) => unreachable!(),
+            AgentSignal::Program(report) => apply_program_report(st, report),
+            AgentSignal::Command => {
+                if !st.program_status.authoritative {
+                    let finished = st.program_status.finished;
+                    reset_program_instance(st);
+                    if finished {
+                        apply_agent(st, None);
+                        let detected = agent_from_shell_mark(
+                            &st.shell,
+                            &crate::core::config::agent_detection_aliases(),
+                        );
+                        if detected.is_some() {
+                            apply_agent(st, detected);
+                        }
+                    }
+                }
+            }
+            AgentSignal::Prompt => finish_program_instance(st),
+            AgentSignal::Reset => {
+                st.program_status = ProgramRecords::default();
+                clear_program_status(st);
+            }
+        }
+    }
+    apply_agent_signals(st, hooks, signals.notification);
+}
+
+fn answer_program_queries(writer: &Mutex<Box<dyn Write + Send>>, count: usize) {
+    if count == 0 {
+        return;
+    }
+    if let Ok(mut writer) = writer.lock() {
+        for _ in 0..count {
+            if writer.write_all(program_status::FEATURE_REPLY).is_err() {
+                break;
+            }
+        }
+        let _ = writer.flush();
+    }
+}
+
+fn apply_program_report(st: &mut PaneState, report: program_status::Report) {
+    use program_status::State;
+
+    // An explicitly named tool or another agent must not overwrite the
+    // foreground agent's root record, just as with foreign hook reports.
+    if let Some(current) = st.agent
+        && report
+            .app
+            .as_deref()
+            .is_some_and(|app| program_status::agent(app) != Some(current))
+    {
+        return;
+    }
+    let reported_agent = report.app.as_deref().and_then(program_status::agent);
+    if st.agent.is_none()
+        && report.state != State::Clear
+        && let Some(agent) = reported_agent
+    {
+        st.agent = Some(agent);
+        notify(st, DaemonMsg::Agent(st.agent));
+    }
+    st.program_status.apply(report);
+    let selected = st.agent.and_then(|agent| st.program_status.selected(agent));
+    if selected.is_some() {
+        st.program_status.authoritative = true;
+    }
+    if st.program_status.authoritative {
+        project_program_status(st, selected);
+    }
+}
+
+fn project_program_status(st: &mut PaneState, selected: Option<program_status::Report>) {
+    use crate::core::cli_agent::{AgentSessionState, AgentStatus};
+    use program_status::State;
+
+    let before = st.agent_session.clone();
+    let sess = st
+        .agent_session
+        .get_or_insert_with(AgentSessionState::default);
+    let status = match selected.as_ref().map(|r| r.state) {
+        Some(State::Working) => AgentStatus::Working,
+        Some(State::Blocked) => AgentStatus::Waiting,
+        Some(State::Done | State::Error) => AgentStatus::Done,
+        _ => AgentStatus::Idle,
+    };
+    if status == AgentStatus::Done && sess.status != AgentStatus::Done {
+        sess.turns = sess.turns.wrapping_add(1);
+    }
+    // A prompt belongs to one blocked record. Never carry a parent's
+    // approval into a blocked child, or from one child into another.
+    let same_wait = status == AgentStatus::Waiting
+        && sess.status == AgentStatus::Waiting
+        && match (&sess.program_status, &selected) {
+            (Some(old), Some(new)) => old.id == new.id && old.kind == new.kind,
+            (None, Some(new)) => {
+                new.id.is_empty()
+                    && sess
+                        .prompt
+                        .as_ref()
+                        .is_none_or(|p| program_prompt_matches(new, p))
+            }
+            _ => false,
+        };
+    if !same_wait {
+        sess.prompt = None;
+    }
+    let was = sess.status;
+    sess.status = status;
+    sess.note_transition(Some(was), unix_ms());
+    sess.message = selected.as_ref().and_then(|r| r.msg.clone());
+    sess.program_status = selected;
+    sess.rich = true;
+    sess.inferred = false;
+    if sess.launch_argv.is_none() {
+        sess.launch_argv = st.agent_argv.clone();
+    }
+    st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
+    if st.agent_session != before {
+        notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
+    }
+}
+
+fn clear_program_status(st: &mut PaneState) {
+    if st
+        .agent_session
+        .as_ref()
+        .is_some_and(|s| s.program_status.is_some())
+    {
+        project_program_status(st, None);
+    }
+}
+
+fn finish_program_instance(st: &mut PaneState) {
+    if !st.program_status.authoritative {
+        return;
+    }
+    st.program_status.finish();
+    let selected = st.agent.and_then(|agent| st.program_status.selected(agent));
+    project_program_status(st, selected);
+}
+
+fn reset_program_instance(st: &mut PaneState) {
+    let held = st.program_status.authoritative
+        || st
+            .agent_session
+            .as_ref()
+            .is_some_and(|s| s.program_status.is_some());
+    st.program_status = ProgramRecords::default();
+    if held {
+        st.agent_session = None;
+        st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
+        st.agent_clock.last_event = None;
+        notify(st, DaemonMsg::AgentStatus(None));
+    }
+}
+
+/// OSC owns status/turn counters; hooks still describe the session and its
+/// settings, and may enrich the root record's currently open question.
+fn merge_program_hook(
+    sess: &mut crate::core::cli_agent::AgentSessionState,
+    event: &crate::core::cli_agent::AgentEvent,
+) {
+    use crate::core::cli_agent::{AgentEventKind, AgentStatus};
+
+    let mut merged = sess.clone();
+    merged.apply_event(event);
+    sess.session_id = merged.session_id;
+    sess.cwd = merged.cwd;
+    sess.readout = merged.readout;
+    if event.kind == AgentEventKind::ToolComplete {
+        sess.activity = merged.activity;
+    }
+    if sess.status == AgentStatus::Waiting
+        && sess
+            .program_status
+            .as_ref()
+            .is_some_and(|r| r.id.is_empty())
+        && matches!(
+            event.kind,
+            AgentEventKind::PermissionRequest | AgentEventKind::QuestionAsked
+        )
+    {
+        if let Some(prompt) = merged.prompt
+            && sess
+                .program_status
+                .as_ref()
+                .is_some_and(|r| program_prompt_matches(r, &prompt))
+        {
+            sess.prompt = Some(prompt);
+        }
+    }
+}
+
+fn program_prompt_matches(
+    report: &program_status::Report,
+    prompt: &crate::core::cli_agent::AgentPrompt,
+) -> bool {
+    use crate::core::cli_agent::AgentPromptKind;
+    use program_status::Kind;
+    report.id.is_empty()
+        && matches!(
+            (report.kind, &prompt.kind),
+            (None, _)
+                | (Some(Kind::Permission), AgentPromptKind::Permission { .. })
+                | (Some(Kind::Question), AgentPromptKind::Question { .. })
+        )
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -3812,7 +4051,7 @@ fn arm_interrupt(state: &Arc<Mutex<PaneState>>) {
             .agent_session
             .as_ref()
             .is_some_and(|s| s.rich && s.mid_turn());
-        if !armable || st.agent_clock.interrupt_pending {
+        if !armable || st.agent_clock.interrupt_pending || st.program_status.authoritative {
             return;
         }
         st.agent_clock.interrupt_pending = true;
@@ -3833,7 +4072,7 @@ fn arm_interrupt(state: &Arc<Mutex<PaneState>>) {
 
 fn settle_interrupt(st: &mut PaneState, armed_at: u64) {
     st.agent_clock.interrupt_pending = false;
-    if st.agent_clock.generation != armed_at || !st.alive {
+    if st.agent_clock.generation != armed_at || !st.alive || st.program_status.authoritative {
         return;
     }
     let Some(sess) = st.agent_session.as_mut().filter(|s| s.mid_turn()) else {
@@ -3848,6 +4087,7 @@ fn settle_interrupt(st: &mut PaneState, armed_at: u64) {
 /// Forget what the agent of a pane that has exited was asking: with its
 /// process gone, nothing is left to take an answer.
 fn drop_agent_prompt(st: &mut PaneState) {
+    finish_program_instance(st);
     if st.agent_session.as_mut().is_some_and(|s| s.drop_prompt()) {
         notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
     }
@@ -3857,6 +4097,9 @@ fn drop_agent_prompt(st: &mut PaneState) {
 /// the daemon's periodic sweep, since a silent pane produces nothing that
 /// would otherwise wake anything up to notice.
 fn expire_stale_agent(st: &mut PaneState, now: std::time::Instant) {
+    if st.program_status.authoritative {
+        return;
+    }
     let working = st
         .agent_session
         .as_ref()
@@ -3910,12 +4153,18 @@ fn apply_agent_signals(
             .agent_session
             .get_or_insert_with(AgentSessionState::default);
         let was = sess.status;
-        sess.apply_event(event);
+        if st.program_status.authoritative {
+            merge_program_hook(sess, event);
+        } else {
+            sess.program_status = None;
+            sess.apply_event(event);
+        }
         sess.note_transition(Some(was), now_ms);
     }
 
     if let Some(body) = notification
         && st.agent.is_some()
+        && !st.program_status.authoritative
         && !st.agent_session.as_ref().is_some_and(|s| s.rich)
     {
         let sess = st
@@ -4164,9 +4413,23 @@ fn apply_agent(
         seed_resumed_session(st);
         return;
     }
+    if agent.is_none() {
+        finish_program_instance(st);
+    } else {
+        st.program_status = ProgramRecords::default();
+    }
+    let keep_finished = agent.is_none()
+        && st.agent_session.as_ref().is_some_and(|s| {
+            s.program_status.as_ref().is_some_and(|r| {
+                matches!(
+                    r.state,
+                    program_status::State::Done | program_status::State::Error
+                )
+            })
+        });
     // The session belongs to whoever was in the foreground. Switching from
     // Claude to omp (or back to the shell) must not keep the previous id.
-    if st.agent_session.is_some() {
+    if st.agent_session.is_some() && !keep_finished {
         st.agent_session = None;
         st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
         st.agent_clock.last_event = None;
@@ -4388,8 +4651,17 @@ struct SniffSignals {
     /// one, the same way the GUI's terminal treats it.
     title: Option<String>,
     shell: Vec<ShellState>,
-    agent_events: Vec<crate::core::cli_agent::AgentEvent>,
+    agent_events: Vec<AgentSignal>,
+    program_queries: usize,
     notification: Option<String>,
+}
+
+enum AgentSignal {
+    Hook(crate::core::cli_agent::AgentEvent),
+    Program(program_status::Report),
+    Command,
+    Prompt,
+    Reset,
 }
 
 struct OscSniffer {
@@ -4404,7 +4676,7 @@ struct OscSniffer {
 impl OscSniffer {
     fn new() -> Self {
         Self {
-            tok: OscTokenizer::new(&[b"0", b"2", b"7", b"133", b"9", b"99", b"777"]),
+            tok: OscTokenizer::new(&[b"0", b"2", b"7", b"133", b"9", b"99", b"777", b"7501"]),
             shell: ShellState::default(),
             title_life: crate::core::osc::TitleLifetime::default(),
             notes: crate::core::osc::Notifications::default(),
@@ -4416,7 +4688,14 @@ impl OscSniffer {
         let shell = &mut self.shell;
         let title_life = &mut self.title_life;
         let notes = &mut self.notes;
-        self.tok.feed(bytes, |payload| {
+        self.tok.feed_controls_at(bytes, |_, control| {
+            let payload = match control {
+                crate::core::osc::Control::Payload(payload) => payload,
+                crate::core::osc::Control::Reset => {
+                    signals.agent_events.push(AgentSignal::Reset);
+                    return;
+                }
+            };
             // In stream order, so that a shell which re-titles itself right
             // after the `D` mark gets the last word over the retirement.
             if title_life.saw(payload) == crate::core::osc::TitleEffect::Retire {
@@ -4427,6 +4706,12 @@ impl OscSniffer {
             } else if let Some(title) = parse_osc_title(payload) {
                 signals.title = Some(title);
             } else if let Some(rest) = payload.strip_prefix(b"133;") {
+                if rest == b"A" || rest.starts_with(b"A;") {
+                    signals.agent_events.push(AgentSignal::Prompt);
+                }
+                if rest == b"C" || rest.starts_with(b"C;") {
+                    signals.agent_events.push(AgentSignal::Command);
+                }
                 if handle_osc133(shell, rest) {
                     match signals.shell.last_mut() {
                         Some(last) if last.at_prompt == shell.at_prompt => {
@@ -4436,7 +4721,11 @@ impl OscSniffer {
                     }
                 }
             } else if let Some(event) = crate::core::cli_agent::parse_agent_event(payload) {
-                signals.agent_events.push(event);
+                signals.agent_events.push(AgentSignal::Hook(event));
+            } else if payload == b"7501;?" {
+                signals.program_queries += 1;
+            } else if let Some(report) = program_status::parse(payload) {
+                signals.agent_events.push(AgentSignal::Program(report));
             } else if let Some((title, body)) = notes.parse(payload) {
                 if title.as_deref() != Some(crate::core::cli_agent::AGENT_EVENT_SENTINEL) {
                     signals.notification = Some(body);
@@ -6566,10 +6855,434 @@ mod tests {
             agent_session: None,
             agent_argv: None,
             agent_clock: AgentClock::default(),
+            program_status: ProgramRecords::default(),
             alive,
             exit_code: None,
             last_redraw_nudge: None,
         }
+    }
+
+    fn feed_program(st: &mut PaneState, sniffer: &mut OscSniffer, body: &str) {
+        apply_signals(
+            st,
+            sniffer.feed(format!("\x1b]7501;{body}\x1b\\").as_bytes()),
+        );
+    }
+
+    fn feed_hook(st: &mut PaneState, body: serde_json::Value) {
+        let event =
+            crate::core::cli_agent::parse_agent_event_body(body.to_string().as_bytes()).unwrap();
+        apply_agent_signals(st, vec![event], None);
+    }
+
+    #[test]
+    fn osc7501_takes_over_status_but_keeps_hook_metadata() {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent};
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"prompt-submit", "session_id":"s1"}),
+        );
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Working
+        );
+        assert!(!st.program_status.authoritative);
+        feed_program(&mut st, &mut sniffer, "state=idle:app=codex");
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"prompt-submit", "model":"gpt-test"}),
+        );
+        assert_eq!(st.agent, Some(CLIAgent::Codex));
+        let sess = st.agent_session.as_ref().unwrap();
+        assert_eq!(sess.status, AgentStatus::Idle);
+        assert_eq!(sess.session_id.as_deref(), Some("s1"));
+        assert_eq!(sess.readout.model.as_deref(), Some("gpt-test"));
+        feed_program(&mut st, &mut sniffer, "state=working:app=codex");
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"stop"}),
+        );
+        assert_eq!(st.agent_session.as_ref().unwrap().turns, 0);
+        feed_program(&mut st, &mut sniffer, "state=done:app=codex");
+        feed_program(&mut st, &mut sniffer, "state=done:app=codex");
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"stop"}),
+        );
+        assert_eq!(st.agent_session.as_ref().unwrap().turns, 1);
+    }
+
+    #[test]
+    fn osc7501_invalid_reports_and_probes_do_not_disable_hook_fallback() {
+        use crate::core::cli_agent::AgentStatus;
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        feed_program(&mut st, &mut sniffer, "state=unknown:app=codex");
+        feed_program(&mut st, &mut sniffer, "state=working:app=codex:msg=AA==");
+        let signals = sniffer.feed(b"\x1b]7501;?\x07");
+        assert_eq!(signals.program_queries, 1);
+        apply_signals(&mut st, signals);
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"permission-request"}),
+        );
+        assert!(!st.program_status.authoritative);
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Waiting
+        );
+        // An unrelated tool's generic reports must not take this agent over.
+        feed_program(&mut st, &mut sniffer, "state=working:app=cargo");
+        assert!(!st.program_status.authoritative);
+        feed_program(&mut st, &mut sniffer, "state=working:app=codex");
+        feed_program(&mut st, &mut sniffer, "state=error:app=cargo");
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Working
+        );
+        assert_eq!(
+            st.agent_session
+                .as_ref()
+                .unwrap()
+                .program_status
+                .as_ref()
+                .unwrap()
+                .app
+                .as_deref(),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn osc7501_clear_does_not_resurrect_hook_status() {
+        use crate::core::cli_agent::AgentStatus;
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        feed_program(&mut st, &mut sniffer, "state=working:app=claude-code");
+        feed_program(&mut st, &mut sniffer, "state=clear");
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"claude", "event":"prompt-submit"}),
+        );
+        assert!(st.program_status.authoritative);
+        let sess = st.agent_session.as_ref().unwrap();
+        assert_eq!(sess.status, AgentStatus::Idle);
+        assert!(sess.program_status.is_none());
+    }
+
+    #[test]
+    fn osc7501_waits_can_be_enriched_but_not_resolved_by_hooks() {
+        use crate::core::cli_agent::AgentStatus;
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        feed_program(
+            &mut st,
+            &mut sniffer,
+            "state=blocked:kind=permission:app=codex",
+        );
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"permission-request", "session_id":"s1",
+            "prompt":{"id":"p1", "kind":"permission", "tool":"Bash", "summary":"cargo test"}}),
+        );
+        assert!(st.agent_session.as_ref().unwrap().prompt.is_some());
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"waiting-resolved", "session_id":"s1",
+            "prompt":{"id":"p1", "kind":"permission", "tool":"Bash", "summary":"cargo test"}}),
+        );
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Waiting
+        );
+        feed_program(&mut st, &mut sniffer, "state=working:app=codex");
+        assert!(st.agent_session.as_ref().unwrap().prompt.is_none());
+        feed_program(&mut st, &mut sniffer, "state=blocked:kind=auth:app=codex");
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"permission-request", "session_id":"s1",
+            "prompt":{"id":"p1", "kind":"permission", "tool":"Bash", "summary":"cargo test"}}),
+        );
+        assert!(st.agent_session.as_ref().unwrap().prompt.is_none());
+    }
+
+    #[test]
+    fn osc7501_children_keep_the_pane_running_or_waiting_after_root_done() {
+        use crate::core::cli_agent::AgentStatus;
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        feed_program(&mut st, &mut sniffer, "state=done:app=claude-code");
+        feed_program(&mut st, &mut sniffer, "state=working:id=worker");
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Working
+        );
+        feed_program(
+            &mut st,
+            &mut sniffer,
+            "state=blocked:id=worker/approval:kind=auth",
+        );
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Waiting
+        );
+        feed_program(&mut st, &mut sniffer, "state=clear:id=worker");
+        assert_eq!(st.agent_session.as_ref().unwrap().status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn osc7501_silence_and_interrupt_inference_never_override_reports() {
+        use crate::core::cli_agent::AgentStatus;
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        feed_program(&mut st, &mut sniffer, "state=working:app=codex");
+        let now = std::time::Instant::now();
+        st.agent_clock.last_event = Some(now);
+        expire_stale_agent(&mut st, now + 2 * AGENT_STALE_AFTER);
+        let generation = st.agent_clock.generation;
+        settle_interrupt(&mut st, generation);
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Working
+        );
+        assert!(!st.agent_session.as_ref().unwrap().inferred);
+    }
+
+    #[test]
+    fn osc7501_prompt_and_reset_are_applied_in_stream_order() {
+        use crate::core::cli_agent::AgentStatus;
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        apply_signals(
+            &mut st,
+            sniffer.feed(b"\x1b]7501;state=working:app=codex\x07\x1b]133;A\x07"),
+        );
+        assert_eq!(st.agent_session.as_ref().unwrap().status, AgentStatus::Idle);
+        assert!(!st.program_status.authoritative);
+        apply_signals(
+            &mut st,
+            sniffer.feed(b"\x1b]133;A\x07\x1b]7501;state=working:app=codex\x07"),
+        );
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Working
+        );
+        apply_signals(&mut st, sniffer.feed(b"\x1b"));
+        apply_signals(
+            &mut st,
+            sniffer.feed(b"c\x1b]7501;state=blocked:app=codex\x07"),
+        );
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Waiting
+        );
+        apply_signals(&mut st, sniffer.feed(b"\x1bc"));
+        assert!(!st.program_status.authoritative);
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"prompt-submit"}),
+        );
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Working
+        );
+    }
+
+    #[test]
+    fn osc7501_a_new_remote_command_drops_the_previous_agent_identity() {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent};
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        feed_program(&mut st, &mut sniffer, "state=working:app=codex");
+        apply_signals(
+            &mut st,
+            sniffer.feed(
+                b"\x1b]133;A\x07\x1b]133;C;claude\x07\x1b]7501;state=working:app=claude-code\x07",
+            ),
+        );
+        assert_eq!(st.agent, Some(CLIAgent::Claude));
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Working
+        );
+        assert!(st.program_status.authoritative);
+    }
+
+    #[test]
+    fn osc7501_exit_preserves_errors_and_new_instances_can_use_hooks() {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent};
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        feed_program(&mut st, &mut sniffer, "state=error:app=codex:msg=ZmFpbGVk");
+        apply_agent(&mut st, None);
+        let sess = st.agent_session.as_ref().unwrap();
+        assert_eq!(sess.status, AgentStatus::Done);
+        assert_eq!(
+            sess.program_status.as_ref().unwrap().state,
+            program_status::State::Error
+        );
+        assert_eq!(sess.message.as_deref(), Some("failed"));
+        apply_agent(&mut st, Some((CLIAgent::Codex, vec!["codex".into()])));
+        feed_hook(
+            &mut st,
+            serde_json::json!({"agent":"codex", "event":"prompt-submit", "session_id":"new"}),
+        );
+        assert!(!st.program_status.authoritative);
+        assert_eq!(
+            st.agent_session.as_ref().unwrap().status,
+            AgentStatus::Working
+        );
+        feed_program(&mut st, &mut sniffer, "state=blocked:app=codex");
+        drop_agent_prompt(&mut st);
+        assert_eq!(st.agent_session.as_ref().unwrap().status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn osc7501_fragmented_reports_and_mixed_hooks_keep_wire_order() {
+        use crate::core::cli_agent::AgentStatus;
+        let mut st = test_state(true);
+        let mut sniffer = OscSniffer::new();
+        assert!(sniffer.feed(b"\x1b]7501;state=wor").agent_events.is_empty());
+        apply_signals(&mut st, sniffer.feed(b"king:app=codex\x1b"));
+        let mixed = concat!(
+            "\\",
+            "\x1b]777;notify;tty7://cli-agent;",
+            r#"{"agent":"codex","event":"stop","session_id":"s1"}"#,
+            "\x07"
+        );
+        apply_signals(&mut st, sniffer.feed(mixed.as_bytes()));
+        let sess = st.agent_session.as_ref().unwrap();
+        assert_eq!(sess.status, AgentStatus::Working);
+        assert_eq!(sess.session_id.as_deref(), Some("s1"));
+        assert_eq!(sess.turns, 0);
+    }
+
+    #[test]
+    fn osc7501_reader_answers_fragmented_probes_before_detached_da1() {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct ByteReader(std::io::Cursor<Vec<u8>>);
+        impl Read for ByteReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(&mut buf[..1])
+            }
+        }
+        for attached in [false, true] {
+            let mut st = test_state(true);
+            let (tx, _rx) = mpsc::channel();
+            if attached {
+                st.subscriber = Some(tx);
+            }
+            let sink = Sink::default();
+            let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+                Arc::new(Mutex::new(Box::new(sink.clone())));
+            let state = Arc::new(Mutex::new(st));
+            DaemonPane::spawn_reader(
+                state.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(OutputGate::new()),
+                Box::new(ByteReader(std::io::Cursor::new(
+                    b"\x1b]7501;?\x1b\\\x1b[c\x1b]7501;state=done:app=codex\x07".to_vec(),
+                ))),
+                writer,
+                || false,
+                ForegroundProbes {
+                    group: Box::new(|| None),
+                    remote: Box::new(|| None),
+                    agent: Box::new(|| None),
+                    cwd: Box::new(|| None),
+                },
+                Arc::new(DeathReporter::new(|| {})),
+            )
+            .join()
+            .unwrap();
+            let expected = if attached {
+                program_status::FEATURE_REPLY.to_vec()
+            } else {
+                [
+                    program_status::FEATURE_REPLY,
+                    detached_reply(Query::DeviceAttributes, false),
+                ]
+                .concat()
+            };
+            assert_eq!(*sink.0.lock().unwrap(), expected);
+            assert_eq!(
+                state.lock().unwrap().agent_session.as_ref().unwrap().status,
+                crate::core::cli_agent::AgentStatus::Done
+            );
+        }
+    }
+
+    #[test]
+    fn osc7501_reader_resets_the_source_when_the_same_agent_restarts() {
+        use crate::core::cli_agent::{AgentStatus, CLIAgent};
+        struct Runs {
+            chunks: VecDeque<(i64, Vec<u8>)>,
+            group: Arc<AtomicI64>,
+        }
+        impl Read for Runs {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some((group, bytes)) = self.chunks.pop_front() else {
+                    return Ok(0);
+                };
+                self.group.store(group, Ordering::SeqCst);
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+        }
+        let group = Arc::new(AtomicI64::new(1));
+        let observed = group.clone();
+        let input = Runs {
+            chunks: VecDeque::from([
+                (2, b"\x1b]7501;state=working:app=codex\x07".to_vec()),
+                (
+                    3,
+                    concat!(
+                        "\x1b]777;notify;tty7://cli-agent;",
+                        r#"{"agent":"codex","event":"prompt-submit","session_id":"new-instance"}"#,
+                        "\x07"
+                    )
+                    .as_bytes()
+                    .to_vec(),
+                ),
+            ]),
+            group,
+        };
+        let state = Arc::new(Mutex::new(test_state(true)));
+        DaemonPane::spawn_reader(
+            state.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(OutputGate::new()),
+            Box::new(input),
+            null_writer(),
+            || true,
+            ForegroundProbes {
+                group: Box::new(move || Some(observed.load(Ordering::SeqCst) as i32)),
+                remote: Box::new(|| None),
+                agent: Box::new(|| Some(Some((CLIAgent::Codex, vec!["codex".into()])))),
+                cwd: Box::new(|| None),
+            },
+            Arc::new(DeathReporter::new(|| {})),
+        )
+        .join()
+        .unwrap();
+        let st = state.lock().unwrap();
+        assert!(!st.program_status.authoritative);
+        let sess = st.agent_session.as_ref().unwrap();
+        assert_eq!(sess.session_id.as_deref(), Some("new-instance"));
+        assert_eq!(sess.status, AgentStatus::Working);
+        assert!(sess.program_status.is_none());
     }
 
     #[test]
@@ -7280,6 +7993,7 @@ mod tests {
             status: AgentStatus::Working,
             message: None,
             session_id: Some("sid".into()),
+            program_status: None,
             launch_argv: None,
             rich: true,
             cwd: None,

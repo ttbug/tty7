@@ -95,6 +95,8 @@ struct PaneRecord {
     agent_argv: Option<Vec<String>>,
     agent_session: Option<crate::core::cli_agent::AgentSessionState>,
     #[serde(default)]
+    program_status: crate::core::program_status::Records,
+    #[serde(default)]
     head_modes: Option<Vec<u8>>,
     /// Length of this pane's ring in the data section, which follows the
     /// manifest in pane order.
@@ -244,6 +246,7 @@ fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File>
             agent: pane.agent,
             agent_argv: pane.agent_argv.clone(),
             agent_session: pane.agent_session.clone(),
+            program_status: pane.program_status.clone(),
             head_modes: pane.head_modes.clone(),
             ring_len: encoded.len() as u32,
         });
@@ -379,6 +382,7 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
             agent: record.agent,
             agent_argv: record.agent_argv,
             agent_session: record.agent_session,
+            program_status: record.program_status,
             head_modes: record.head_modes,
         });
     }
@@ -424,6 +428,7 @@ mod tests {
             agent: None,
             agent_argv: None,
             agent_session: None,
+            program_status: Default::default(),
             head_modes: None,
         }
     }
@@ -482,6 +487,38 @@ mod tests {
             "a silent pane is still a live shell"
         );
         assert!(adopted.panes[0].ring.is_empty());
+    }
+
+    #[test]
+    fn osc7501_records_and_clear_tombstones_survive_handoff() {
+        use crate::core::cli_agent::CLIAgent;
+        use crate::core::program_status::{State, parse};
+
+        let mut pane = carried(3, 20, b"");
+        pane.program_status
+            .apply(parse(b"7501;state=done:app=codex").unwrap());
+        pane.program_status
+            .apply(parse(b"7501;state=blocked:id=child:kind=question").unwrap());
+        pane.program_status.authoritative = true;
+        let staged = stage(&[pane], 4).unwrap();
+        let mut adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).unwrap();
+        let mut pane = adopted.panes.pop().unwrap();
+        assert!(pane.program_status.authoritative);
+        assert_eq!(
+            pane.program_status.selected(CLIAgent::Codex).unwrap().state,
+            State::Blocked
+        );
+        pane.program_status
+            .apply(parse(b"7501;state=clear").unwrap());
+        let staged = stage(&[pane], 4).unwrap();
+        let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).unwrap();
+        assert!(adopted.panes[0].program_status.authoritative);
+        assert!(
+            adopted.panes[0]
+                .program_status
+                .selected(CLIAgent::Codex)
+                .is_none()
+        );
     }
 
     #[test]
