@@ -3511,11 +3511,7 @@ impl Tty7App {
                         cx,
                     ))
                     .child(brand)
-                    .child(crate::ui::scrollbar::with_vertical_scrollbar(
-                        "tab-sidebar-scrollbar",
-                        list,
-                        &self.sidebar_scroll,
-                    ))
+                    .child(list)
                     .child(workspace_footer),
             )
             .child(handle)
@@ -7440,6 +7436,75 @@ mod fold_tests {
         assert!(
             (auto_to_auto - px(GROUP_GAP)).abs() < px(0.5),
             "auto-to-auto gap ({auto_to_auto:?}) should equal GROUP_GAP ({GROUP_GAP})"
+        );
+    }
+
+    #[gpui::test]
+    fn sidebar_list_scrolls_without_scrollbar_overlay(cx: &mut TestAppContext) {
+        use gpui::{ScrollDelta, ScrollWheelEvent, point};
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 12);
+        vcx.simulate_resize(gpui::size(px(1200.), px(360.)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let scroll = app.read_with(&vcx, |app, _| app.sidebar_scroll.clone());
+        assert!(
+            scroll.max_offset().y > px(0.),
+            "sidebar list should overflow vertically in a 360px window, got {:?}",
+            scroll.max_offset()
+        );
+        assert_eq!(scroll.offset().y, px(0.));
+
+        let bounds = scroll.bounds();
+        vcx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
+        vcx.simulate_event(ScrollWheelEvent {
+            position: bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: Default::default(),
+        });
+        vcx.run_until_parked();
+
+        let scrolled_offset = scroll.offset().y;
+        assert!(
+            scrolled_offset < px(0.),
+            "wheel scroll should still scroll the sidebar list, got {:?}",
+            scrolled_offset
+        );
+
+        let right_edge_spot = point(bounds.right() - px(4.), bounds.bottom() - px(6.));
+        vcx.simulate_click(right_edge_spot, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            scroll.offset().y,
+            scrolled_offset,
+            "clicking the right edge must not jump an invisible scrollbar track"
+        );
+
+        vcx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
+        vcx.simulate_event(ScrollWheelEvent {
+            position: bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(120.))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert_eq!(scroll.offset().y, px(0.));
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.activate(11, window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            scroll.offset().y < px(0.),
+            "activating an off-screen tab should still reveal it via sidebar_scroll, got {:?}",
+            scroll.offset().y
         );
     }
 
