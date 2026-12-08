@@ -1251,12 +1251,19 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsEditorMarkdownPreviewDesc => {
             "打开 Markdown 文件时显示渲染后的预览而不是源码。"
         }
+        L10nKey::SettingsSidebarRecentTasks => "显示最近任务",
+        L10nKey::SettingsSidebarRecentTasksDesc => {
+            "在侧边栏底部显示近期使用过的历史 Agent 会话，便于按项目折叠浏览和快速恢复。"
+        }
         L10nKey::SettingsSearchEditorGitGutterKeywords => {
             "git 更改 标记 差异 暂存 修改 新增 删除 gutter diff"
         }
         L10nKey::SettingsSearchEditorLspKeywords => "lsp 语言服务器 诊断 错误 警告 补全 定义",
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "换行 自动换行 长行 wrap",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => "markdown 预览 渲染 md",
+        L10nKey::SettingsSearchSidebarRecentTasksKeywords => {
+            "最近任务 历史 会话 侧边栏 项目 恢复 recent tasks history sidebar agent"
+        }
         L10nKey::SettingsFilesShowHidden => "显示隐藏文件",
         L10nKey::SettingsFilesShowHiddenDesc => {
             "在文件树及其名称搜索中列出以点开头的文件和文件夹，例如 .git 和 .env。"

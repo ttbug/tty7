@@ -767,6 +767,11 @@ fn settings_search_entries() -> &'static [SearchEntry] {
         },
         SearchEntry {
             section: General,
+            title: SettingsSidebarRecentTasks,
+            keywords: SettingsSearchSidebarRecentTasksKeywords,
+        },
+        SearchEntry {
+            section: General,
             title: SettingsFilesShowHidden,
             keywords: SettingsSearchFilesShowHiddenKeywords,
         },
@@ -872,6 +877,7 @@ impl SearchEntry {
             L10nKey::SettingsEditorLsp => "editor_lsp",
             L10nKey::SettingsEditorSoftWrap => "editor_soft_wrap",
             L10nKey::SettingsEditorMarkdownPreview => "editor_markdown_preview",
+            L10nKey::SettingsSidebarRecentTasks => "sidebar_show_recent_tasks",
             L10nKey::SettingsFilesShowHidden => "files_show_hidden",
             L10nKey::SettingsNotifyOnCommandFinish => "notify_on_command_finish",
             L10nKey::SettingsNotifyThreshold => "notify_threshold_secs",
@@ -993,6 +999,7 @@ impl SearchEntry {
             L10nKey::SettingsEditorLsp => t(L10nKey::SettingsEditorLspDesc),
             L10nKey::SettingsEditorSoftWrap => t(L10nKey::SettingsEditorSoftWrapDesc),
             L10nKey::SettingsEditorMarkdownPreview => t(L10nKey::SettingsEditorMarkdownPreviewDesc),
+            L10nKey::SettingsSidebarRecentTasks => t(L10nKey::SettingsSidebarRecentTasksDesc),
             L10nKey::SettingsFilesShowHidden => t(L10nKey::SettingsFilesShowHiddenDesc),
             L10nKey::SettingsNotifyOnCommandFinish => t(L10nKey::SettingsNotifyOnCommandFinishDesc),
             L10nKey::SettingsNotifyThreshold => t(L10nKey::SettingsNotifyThresholdDesc),
@@ -1048,6 +1055,9 @@ impl SearchEntry {
             L10nKey::SettingsEditorSoftWrap => cfg.editor_soft_wrap != defaults.editor_soft_wrap,
             L10nKey::SettingsEditorMarkdownPreview => {
                 cfg.editor_markdown_preview != defaults.editor_markdown_preview
+            }
+            L10nKey::SettingsSidebarRecentTasks => {
+                cfg.sidebar_show_recent_tasks != defaults.sidebar_show_recent_tasks
             }
             L10nKey::SettingsFilesShowHidden => cfg.files_show_hidden != defaults.files_show_hidden,
             L10nKey::SettingsNotifyOnCommandFinish => {
@@ -3055,6 +3065,37 @@ mod tests {
         assert_eq!(changed, vec![L10nKey::SettingsAutoHideTitlebarButtons]);
     }
 
+    #[test]
+    fn the_sidebar_recent_tasks_switch_is_found_by_key_and_name_and_marks_only_itself() {
+        let entry = settings_search_entries()
+            .iter()
+            .find(|e| e.title == L10nKey::SettingsSidebarRecentTasks)
+            .unwrap();
+        assert!(entry.section == SettingsSection::General);
+        for locale in ["en", "zh-CN", "ja-JP", "ru-RU"] {
+            crate::ui::i18n::set_locale(locale);
+            let name = t(L10nKey::SettingsSidebarRecentTasks);
+            for query in ["sidebar_show_recent_tasks", name] {
+                assert!(entry_matches(entry, query), "{locale}: {query}");
+                assert_eq!(
+                    best_matching_section(query).unwrap().profile_label(),
+                    SettingsSection::General.profile_label(),
+                    "{locale}: {query}"
+                );
+            }
+        }
+        crate::ui::i18n::set_locale("en");
+
+        let mut cfg = Config::default();
+        cfg.sidebar_show_recent_tasks = false;
+        let changed = settings_search_entries()
+            .iter()
+            .filter(|e| e.modified(&cfg))
+            .map(|e| e.title)
+            .collect::<Vec<_>>();
+        assert_eq!(changed, vec![L10nKey::SettingsSidebarRecentTasks]);
+    }
+
     /// A shortcut is the first thing someone searching a settings window for a
     /// feature by name is after, and the Keybindings page was the one page the
     /// search could not see into: searching "split" found the settings that
@@ -4426,5 +4467,69 @@ mod gpui_tests {
         });
         assert!(prompt_editor);
         assert!(tab_completion, "the completion menu comes back with it");
+    }
+
+    #[gpui::test]
+    fn general_editor_group_renders_recent_tasks_switch_and_resets(cx: &mut TestAppContext) {
+        crate::core::config::pin_test_config_dir();
+        let (app, mut vcx) = harness(cx);
+        vcx.simulate_resize(size(px(1100.), px(1600.)));
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_settings_then(window, cx, |this, window, cx| {
+                this.navigate_settings(
+                    SettingsSection::General,
+                    Some(crate::ui::i18n::L10nKey::SettingsSidebarRecentTasks),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (section, focused, default_on) = vcx.update(|_, cx| {
+            let s = app.read(cx).active_settings().unwrap();
+            (
+                s.section,
+                s.focused_setting,
+                cx.global::<Config>().sidebar_show_recent_tasks,
+            )
+        });
+        assert!(matches!(section, SettingsSection::General));
+        assert_eq!(
+            focused,
+            Some(crate::ui::i18n::L10nKey::SettingsSidebarRecentTasks)
+        );
+        assert!(default_on, "recent tasks should default on");
+
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.set_sidebar_show_recent_tasks(false, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !vcx.update(|_, cx| cx.global::<Config>().sidebar_show_recent_tasks),
+            "toggling the setting off should update Config"
+        );
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.reset_settings_value(
+                crate::ui::i18n::L10nKey::SettingsSidebarRecentTasks,
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.update(|_, cx| cx.global::<Config>().sidebar_show_recent_tasks),
+            "resetting the row should restore the default (on)"
+        );
     }
 }

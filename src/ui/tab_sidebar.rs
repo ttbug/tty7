@@ -3526,6 +3526,9 @@ impl Tty7App {
     /// Triggers an asynchronous host-aware scan for recent historical agent
     /// sessions while respecting `RECENT_TASKS_REFRESH_SECS` cooldowns.
     pub(crate) fn maybe_refresh_sidebar_recent(&mut self, cx: &mut Context<Self>) {
+        if !cx.global::<Config>().sidebar_show_recent_tasks {
+            return;
+        }
         let host_id = self.spawn_host(cx);
         if self.sidebar_recent.host != Some(host_id) {
             self.sidebar_recent.host = Some(host_id);
@@ -3596,8 +3599,11 @@ impl Tty7App {
         now_ms: u64,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let active_sessions = collect_active_session_keys(&self.tabs, cx);
         let cfg = cx.global::<Config>();
+        if !cfg.sidebar_show_recent_tasks {
+            return None;
+        }
+        let active_sessions = collect_active_session_keys(&self.tabs, cx);
         let groups = build_recent_task_groups(
             &self.sidebar_recent.sessions,
             &active_sessions,
@@ -7603,6 +7609,60 @@ mod fold_tests {
         });
         assert!(vcx.debug_bounds("sidebar-recent-project-8").is_some());
         assert!(vcx.debug_bounds("sidebar-recent-project-9").is_some());
+    }
+
+    #[gpui::test]
+    fn recent_tasks_hides_and_restores_with_config_switch(cx: &mut TestAppContext) {
+        use crate::core::cli_agent::CLIAgent;
+
+        crate::core::config::pin_test_config_dir();
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        vcx.simulate_resize(gpui::size(px(1200.), px(900.)));
+        vcx.run_until_parked();
+
+        app.update(&mut vcx, |app, cx| {
+            let host_id = app.spawn_host(cx);
+            app.sidebar_recent.host = Some(host_id);
+            app.sidebar_recent.sessions = vec![PastSession {
+                agent: CLIAgent::Codex,
+                id: "sess-toggle-0".into(),
+                cwd: Some(PathBuf::from("/w/recent-toggle")),
+                title: "Toggle recent task".into(),
+                branch: None,
+                updated: 10_000,
+            }];
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(vcx.debug_bounds("sidebar-recent-project-0").is_some());
+
+        app.update(&mut vcx, |app, cx| {
+            app.set_sidebar_show_recent_tasks(false, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("sidebar-recent-project-0").is_none(),
+            "turning off sidebar_show_recent_tasks hides the section"
+        );
+
+        app.update(&mut vcx, |app, cx| {
+            app.set_sidebar_show_recent_tasks(true, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("sidebar-recent-project-0").is_some(),
+            "turning on sidebar_show_recent_tasks restores the section"
+        );
     }
 
     #[gpui::test]

@@ -1448,6 +1448,10 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsEditorMarkdownPreviewDesc => {
             "Открывать Markdown в режиме просмотра, а не как исходный текст."
         }
+        L10nKey::SettingsSidebarRecentTasks => "Показывать недавние задачи",
+        L10nKey::SettingsSidebarRecentTasksDesc => {
+            "Показывать внизу боковой панели недавние прошлые сеансы агентов, сгруппированные по проектам для быстрого возобновления."
+        }
         L10nKey::SettingsSearchEditorGitGutterKeywords => {
             "поля различия изменения метки индекс изменено добавлено удалено git gutter diff changes markers staged index scm vcs modified added deleted"
         }
@@ -1459,6 +1463,9 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => {
             "просмотр разметка markdown preview rendered md readme"
+        }
+        L10nKey::SettingsSearchSidebarRecentTasksKeywords => {
+            "недавние задачи история сеансы боковая панель проекты возобновить показать скрыть recent tasks history sidebar agent"
         }
         L10nKey::SettingsFilesShowHidden => "Показывать скрытые файлы",
         L10nKey::SettingsFilesShowHiddenDesc => {

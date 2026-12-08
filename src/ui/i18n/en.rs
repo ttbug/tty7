@@ -1335,6 +1335,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsEditorMarkdownPreviewDesc => {
             "Show Markdown files as a rendered preview rather than as source when they open."
         }
+        L10nKey::SettingsSidebarRecentTasks => "Show recent tasks",
+        L10nKey::SettingsSidebarRecentTasksDesc => {
+            "Show recently used past agent sessions at the bottom of the sidebar, grouped by project for quick resume."
+        }
         L10nKey::SettingsSearchEditorGitGutterKeywords => {
             "git gutter diff changes markers staged index scm vcs modified added deleted"
         }
@@ -1344,6 +1348,9 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "wrap soft wrap long lines editor",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => {
             "markdown preview rendered md readme"
+        }
+        L10nKey::SettingsSearchSidebarRecentTasksKeywords => {
+            "recent tasks history sessions sidebar project resume agent show hide"
         }
         L10nKey::SettingsFilesShowHidden => "Show hidden files",
         L10nKey::SettingsFilesShowHiddenDesc => {

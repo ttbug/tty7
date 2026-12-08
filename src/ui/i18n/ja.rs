@@ -1401,6 +1401,10 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsEditorMarkdownPreviewDesc => {
             "Markdown ファイルを開いたとき、ソースではなくレンダリングしたプレビューを表示します。"
         }
+        L10nKey::SettingsSidebarRecentTasks => "最近のタスクを表示",
+        L10nKey::SettingsSidebarRecentTasksDesc => {
+            "サイドバー下部に最近使った過去のエージェントセッションをプロジェクト別に表示し、すばやく再開できるようにします。"
+        }
         L10nKey::SettingsSearchEditorGitGutterKeywords => {
             "git 変更 マーカー 差分 ステージ 変更 追加 削除 gutter diff"
         }
@@ -1408,6 +1412,9 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSearchEditorSoftWrapKeywords => "折り返し 長い行 wrap",
         L10nKey::SettingsSearchEditorMarkdownPreviewKeywords => {
             "markdown プレビュー レンダリング md"
+        }
+        L10nKey::SettingsSearchSidebarRecentTasksKeywords => {
+            "最近のタスク 履歴 セッション サイドバー プロジェクト 再開 recent tasks history sidebar agent"
         }
         L10nKey::SettingsFilesShowHidden => "隠しファイルを表示",
         L10nKey::SettingsFilesShowHiddenDesc => {

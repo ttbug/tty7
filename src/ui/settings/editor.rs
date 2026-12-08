@@ -29,11 +29,12 @@ impl Tty7App {
 
     pub(super) fn render_editor_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let cfg = cx.global::<Config>();
-        let (git_gutter, lsp, soft_wrap, markdown) = (
+        let (git_gutter, lsp, soft_wrap, markdown, recent_tasks) = (
             cfg.editor_git_gutter,
             cfg.editor_lsp,
             cfg.editor_soft_wrap,
             cfg.editor_markdown_preview,
+            cfg.sidebar_show_recent_tasks,
         );
         let git_gutter =
             self.settings_switch("wt-editor-git-gutter", git_gutter, cx, |this, on, _, cx| {
@@ -50,6 +51,12 @@ impl Tty7App {
             self.settings_switch("wt-editor-markdown", markdown, cx, |this, on, _, cx| {
                 this.set_editor_markdown_preview(on, cx)
             });
+        let recent_tasks = self.settings_switch(
+            "wt-sidebar-recent-tasks",
+            recent_tasks,
+            cx,
+            |this, on, _, cx| this.set_sidebar_show_recent_tasks(on, cx),
+        );
         self.settings_group(
             Some(t(L10nKey::SettingsEditor)),
             None,
@@ -76,6 +83,12 @@ impl Tty7App {
                     t(L10nKey::SettingsEditorMarkdownPreview),
                     t(L10nKey::SettingsEditorMarkdownPreviewDesc),
                     markdown,
+                    cx,
+                ),
+                self.settings_row(
+                    t(L10nKey::SettingsSidebarRecentTasks),
+                    t(L10nKey::SettingsSidebarRecentTasksDesc),
+                    recent_tasks,
                     cx,
                 ),
             ]

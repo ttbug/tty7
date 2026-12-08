@@ -4128,6 +4128,13 @@ impl Tty7App {
         self.update_config(cx, |cfg| cfg.sidebar_auto_grouping = on);
     }
 
+    pub(crate) fn set_sidebar_show_recent_tasks(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.sidebar_recent.last_fetched = None;
+        }
+        self.update_config(cx, |cfg| cfg.sidebar_show_recent_tasks = on);
+    }
+
     pub(crate) fn toggle_tab_sidebar(&mut self, cx: &mut Context<Self>) {
         let next = match cx.global::<Config>().tab_bar_position {
             TabBarPosition::Top => TabBarPosition::Left,
@@ -7496,6 +7503,9 @@ impl Tty7App {
             L10nKey::SettingsEditorMarkdownPreview => {
                 self.set_editor_markdown_preview(defaults.editor_markdown_preview, cx)
             }
+            L10nKey::SettingsSidebarRecentTasks => {
+                self.set_sidebar_show_recent_tasks(defaults.sidebar_show_recent_tasks, cx)
+            }
             L10nKey::SettingsFilesShowHidden => {
                 self.set_files_show_hidden(defaults.files_show_hidden, cx)
             }
@@ -9785,7 +9795,7 @@ impl Render for Tty7App {
         // two spellings of "is the rail up" is one more than the layout can
         // afford to have disagree.
         let rail = self.sidebar_open(cx);
-        if rail {
+        if rail && cx.global::<Config>().sidebar_show_recent_tasks {
             self.maybe_refresh_sidebar_recent(cx);
         }
         // A hover flag is only written by its sheet, and only on a change of
