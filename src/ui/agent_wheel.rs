@@ -38,7 +38,7 @@ pub(crate) const WHEEL_ITEMS: [AgentWheelTarget; 6] = [
     AgentWheelTarget::Agent(CLIAgent::Antigravity),
     AgentWheelTarget::Agent(CLIAgent::Codex),
     AgentWheelTarget::Agent(CLIAgent::Claude),
-    AgentWheelTarget::Agent(CLIAgent::OpenCode),
+    AgentWheelTarget::Agent(CLIAgent::Kimi),
     AgentWheelTarget::Agent(CLIAgent::Pi),
     AgentWheelTarget::Shell,
 ];
@@ -60,7 +60,7 @@ pub(crate) fn item_glow_rgb(target: AgentWheelTarget) -> u32 {
         AgentWheelTarget::Agent(CLIAgent::Antigravity) => 0x38BDF8,
         AgentWheelTarget::Agent(CLIAgent::Codex) => 0x34D399,
         AgentWheelTarget::Agent(CLIAgent::Claude) => 0xD97757,
-        AgentWheelTarget::Agent(CLIAgent::OpenCode) => 0x8B5CF6,
+        AgentWheelTarget::Agent(CLIAgent::Kimi) => 0x027AFF,
         AgentWheelTarget::Agent(CLIAgent::Pi) => 0xF59E0B,
         AgentWheelTarget::Agent(_) => 0x38BDF8,
         AgentWheelTarget::Shell => 0xCBD5E1,
@@ -742,7 +742,7 @@ mod tests {
                 "Antigravity",
                 "Codex",
                 "Claude Code",
-                "OpenCode",
+                "Kimi Code",
                 "Pi",
                 "Shell"
             ]

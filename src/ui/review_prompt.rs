@@ -1364,6 +1364,7 @@ mod tests {
                 CLIAgent::Pi,
                 CLIAgent::OpenCode,
                 CLIAgent::Grok,
+                CLIAgent::Kimi,
                 CLIAgent::Claude,
             ],
             Some(CLIAgent::Qwen),
@@ -1376,6 +1377,7 @@ mod tests {
                 CLIAgent::Pi,
                 CLIAgent::OpenCode,
                 CLIAgent::Grok,
+                CLIAgent::Kimi,
                 CLIAgent::Claude,
             ]
         );
@@ -1397,6 +1399,17 @@ mod tests {
         assert_eq!(
             default_reviewer_index(&appended_grok, Some(CLIAgent::Grok)),
             1
+        );
+
+        let appended_kimi = crate::ui::handoff_prompt::filter_relay_candidates(
+            vec![CLIAgent::Codex],
+            Some(CLIAgent::Kimi),
+            false,
+        );
+        assert_eq!(appended_kimi, vec![CLIAgent::Codex, CLIAgent::Kimi]);
+        assert_eq!(
+            default_reviewer_index(&appended_kimi, Some(CLIAgent::Kimi)),
+            0
         );
 
         let fallback = crate::ui::handoff_prompt::filter_relay_candidates(

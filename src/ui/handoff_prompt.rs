@@ -62,13 +62,14 @@ fn unix_secs_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-pub(crate) const ALLOWED_RELAY_AGENTS: [CLIAgent; 6] = [
+pub(crate) const ALLOWED_RELAY_AGENTS: [CLIAgent; 7] = [
     CLIAgent::Claude,
     CLIAgent::Codex,
     CLIAgent::Pi,
     CLIAgent::Antigravity,
     CLIAgent::OpenCode,
     CLIAgent::Grok,
+    CLIAgent::Kimi,
 ];
 
 fn is_allowed_relay_agent(agent: CLIAgent) -> bool {
@@ -77,7 +78,7 @@ fn is_allowed_relay_agent(agent: CLIAgent) -> bool {
 
 /// Filter selectable target agents for session handoff and independent review,
 /// keeping only the allowed relay agents (`Claude Code`, `Codex`, `Pi`,
-/// `Antigravity`, `OpenCode`, `Grok`).
+/// `Antigravity`, `OpenCode`, `Grok`, `Kimi Code`).
 pub(crate) fn filter_relay_candidates(
     mut agents: Vec<CLIAgent>,
     source_agent: Option<CLIAgent>,
@@ -1131,6 +1132,7 @@ mod tests {
                 CLIAgent::Pi,
                 CLIAgent::Antigravity,
                 CLIAgent::Grok,
+                CLIAgent::Kimi,
             ]
         );
 
@@ -1145,6 +1147,7 @@ mod tests {
             CLIAgent::OpenCode,
             CLIAgent::Pi,
             CLIAgent::Grok,
+            CLIAgent::Kimi,
             CLIAgent::Claude,
         ];
         assert_eq!(
@@ -1155,6 +1158,7 @@ mod tests {
                 CLIAgent::OpenCode,
                 CLIAgent::Pi,
                 CLIAgent::Grok,
+                CLIAgent::Kimi,
                 CLIAgent::Claude,
             ]
         );
@@ -1166,6 +1170,7 @@ mod tests {
                 CLIAgent::OpenCode,
                 CLIAgent::Pi,
                 CLIAgent::Grok,
+                CLIAgent::Kimi,
                 CLIAgent::Claude,
             ]
         );
@@ -1177,12 +1182,17 @@ mod tests {
                 CLIAgent::OpenCode,
                 CLIAgent::Pi,
                 CLIAgent::Grok,
+                CLIAgent::Kimi,
                 CLIAgent::Claude,
             ]
         );
         assert_eq!(
             filter_relay_candidates(vec![CLIAgent::Codex], Some(CLIAgent::Grok), true),
             vec![CLIAgent::Grok, CLIAgent::Codex]
+        );
+        assert_eq!(
+            filter_relay_candidates(vec![CLIAgent::Codex], Some(CLIAgent::Kimi), true),
+            vec![CLIAgent::Kimi, CLIAgent::Codex]
         );
         assert_eq!(
             filter_relay_candidates(vec![CLIAgent::Codex], Some(CLIAgent::Antigravity), true),

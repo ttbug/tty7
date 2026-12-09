@@ -5627,7 +5627,7 @@ mod fold_tests {
             CLIAgent::Antigravity,
             CLIAgent::Codex,
             CLIAgent::Claude,
-            CLIAgent::OpenCode,
+            CLIAgent::Kimi,
             CLIAgent::Pi,
         ] {
             assert_eq!(
@@ -5645,7 +5645,7 @@ mod fold_tests {
             CLIAgent::Aider,
             CLIAgent::Copilot,
             CLIAgent::Grok,
-            CLIAgent::Kimi,
+            CLIAgent::OpenCode,
             CLIAgent::CommandCode,
         ] {
             assert_eq!(
