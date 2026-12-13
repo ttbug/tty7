@@ -1481,7 +1481,12 @@ impl Tty7App {
                 let agent = tab.agent(cx).or_else(|| tab.asleep_agent());
                 let agent_status = tab.agent_status(cx);
                 let agent_unread = tab.agent_unread_count(cx);
-                let handoff_node = self.handoff_node_for_tab(tab.tree_id.get()).cloned();
+                let handoff_chain = self.handoff_chain_for_tab(tab.tree_id.get());
+                let handoff_node = handoff_chain
+                    .and_then(|c| c.node(tab.tree_id.get()))
+                    .cloned();
+                let awaiting_receipt =
+                    handoff_chain.is_some_and(|c| c.awaiting_receipt(tab.tree_id.get()));
                 let is_review_tab = self.review_link_for_tab(tab.tree_id.get()).is_some();
                 let is_nested_review_child = review_parent_slots[slot].is_some();
                 let review_child_count = self.active_review_count_for_parent(tab.tree_id.get());
@@ -1913,7 +1918,12 @@ impl Tty7App {
                                 .gap(px(6.))
                                 .when_some(
                                     handoff_node.as_ref().and_then(|node| {
-                                        if node.handed_off {
+                                        if awaiting_receipt {
+                                            Some((
+                                                false,
+                                                t(L10nKey::HandoffAwaitingReceipt).to_string(),
+                                            ))
+                                        } else if node.handed_off {
                                             Some((
                                                 false,
                                                 t(L10nKey::HandoffBadgePassed).to_string(),
@@ -5299,15 +5309,17 @@ mod fold_tests {
                 id: "chain-ui".into(),
                 nodes: vec![
                     HandoffNode {
+                        receipt: None,
                         tab_id: prev_id,
                         baton_index: 1,
                         agent: Some(CLIAgent::Antigravity),
                         label: "origin task".into(),
                         doc_path: Some(PathBuf::from(".tmp/handoffs/demo.md")),
                         goal: None,
-                        handed_off: true,
+                        handed_off: false,
                     },
                     HandoffNode {
+                        receipt: None,
                         tab_id: next_id,
                         baton_index: 2,
                         agent: Some(CLIAgent::Claude),
@@ -5323,6 +5335,17 @@ mod fold_tests {
             (next_id, prev_id)
         });
         vcx.run_until_parked();
+
+        let confirm = vcx.debug_bounds("handoff-confirm").unwrap();
+        app.update(&mut vcx, |app, _| {
+            assert!(!app.handoff_node_for_tab(tab_prev).unwrap().handed_off);
+        });
+        vcx.simulate_click(confirm.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("handoff-confirm").is_none());
+        app.update(&mut vcx, |app, _| {
+            assert!(app.handoff_node_for_tab(tab_prev).unwrap().handed_off);
+        });
 
         assert!(vcx.debug_bounds("sidebar-session-heading-0").is_some());
         assert!(vcx.debug_bounds("sidebar-session-heading-1").is_some());
@@ -5363,8 +5386,10 @@ mod fold_tests {
             let child_id = app.tabs[1].tree_id.get();
             app.review_links.push(ReviewLink {
                 id: "review-ui".into(),
+                progress: crate::core::review::ReviewProgress::from_report("R1 | P1 | issue", None),
                 source_tab_id: parent_id,
                 review_tab_id: child_id,
+                binding: None,
                 source_agent: Some(CLIAgent::Antigravity),
                 reviewer_agent: CLIAgent::Claude,
                 source_label: "交接文档".into(),

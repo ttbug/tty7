@@ -2533,15 +2533,22 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::HandoffDialogTitle => "Передать в новую сессию",
         L10nKey::HandoffDialogSource => "Из «{origin}»",
         L10nKey::HandoffDialogInfo => {
-            "Отправит исходной сессии запрос на 3-частную сводку, сохранит её с изменениями Git в .tmp/handoffs/ и передаст новой сессии однострочную подсказку для чтения."
+            "Запросите сводку у исходного сеанса. Отредактируйте сводку и данные Git перед сохранением в .tmp/handoffs/ и запуском нового сеанса."
         }
+        L10nKey::RelayNoGit => "Данные Git недоступны",
         L10nKey::HandoffDialogTargetAgent => "Целевой агент (по умолчанию текущий)",
         L10nKey::HandoffDialogGoalLabel => "Цель следующего этапа (необязательно)",
         L10nKey::HandoffDialogGoalPlaceholder => {
             "Например: перейти к разработке или добавить тесты"
         }
         L10nKey::HandoffDialogConfirm => "Передать в новую сессию",
-        L10nKey::HandoffPendingNotice => "Исходная сессия формирует сводку передачи…",
+        L10nKey::HandoffPendingNotice => {
+            "Собираем требования, решения, результаты проверок и дальнейшие шаги…"
+        }
+        L10nKey::RelayTaskIncluded => "Контекст задачи добавлен",
+        L10nKey::RelayTaskUnavailable => {
+            "Предыдущую передачу проверить не удалось. Проверьте полноту данных."
+        }
         L10nKey::HandoffFinishNow => "Передать сейчас",
         L10nKey::HandoffBadgeReceived => "Этап #{n}",
         L10nKey::HandoffBadgePassed => "Передано",
@@ -2550,6 +2557,26 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::HandoffBannerPrev => "Предыдущий",
         L10nKey::HandoffTimelineTitle => "Лента эстафеты",
         L10nKey::HandoffTimelineItem => "Этап #{n} · {label}",
+        L10nKey::RelayUnavailable => {
+            "Документ не сохранён. Проверьте каталог и подключение и повторите попытку."
+        }
+        L10nKey::RelayBusy => "Агент занят или ждёт подтверждения. Повторите позже.",
+        L10nKey::RelayChanged => "Не удалось проверить исходную панель или сеанс. Начните заново.",
+        L10nKey::HandoffIncomplete => {
+            "Нет полной сводки этого хода. Повторите позже или начните заново."
+        }
+        L10nKey::HandoffAwaitingReceipt => "Ожидает приёма",
+        L10nKey::HandoffConfirmReceipt => "Подтвердить приём",
+        L10nKey::HandoffTargetUnavailable => {
+            "Не удалось проверить принимающую панель. Убедитесь, что в ней запущен нужный агент."
+        }
+        L10nKey::RelayGuideFailed => {
+            "Отправка не завершена. Проверьте сеанс и скопируйте инструкции."
+        }
+        L10nKey::RelayCopyGuide => "Копировать инструкции",
+        L10nKey::HandoffInProgress => {
+            "Завершите или отмените передачу и продолжите из последнего сеанса."
+        }
         L10nKey::HandoffDocMissing => "Документ передачи не найден: {path}",
         L10nKey::HandoffTabClosed => "Предыдущая сессия уже закрыта",
         L10nKey::HandoffPrefixContinue => "Продолжение · {label}",
@@ -2563,9 +2590,28 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::ReviewDialogTitle => "Запустить независимое ревью",
         L10nKey::ReviewDialogSource => "На основе «{origin}»",
         L10nKey::ReviewDialogTargetAgent => "Целевой агент ревью",
-        L10nKey::ReviewDialogScopeLabel => "Область контекста (защита от перегрузки)",
-        L10nKey::ReviewDialogScopeRecent => "Недавние изменения и запросы (рекомендуется)",
-        L10nKey::ReviewDialogScopeFull => "Вся сессия",
+        L10nKey::RelayPreviewTitle => "Просмотр и правка контекста",
+        L10nKey::RelayPreviewButton => "Просмотр контекста",
+        L10nKey::RelayPreviewBusy => "Завершите текущий просмотр",
+        L10nKey::RelayPreviewEmpty => "Документ не может быть пустым",
+        L10nKey::RelayTerminal => "Конец вывода терминала, возможны пропуски",
+        L10nKey::RelayTranscript => "Фрагмент истории сеанса",
+        L10nKey::RelayNoContext => "Без истории",
+        L10nKey::RelayStatOnly => "Только статус и статистика Git",
+        L10nKey::RelayUntracked => "неотслеживаемых файлов, только пути",
+        L10nKey::ReviewInvalidGit => "Проверьте репозиторий, ревизии или пути изменений",
+        L10nKey::ReviewDiffCut => "Патч обрезан до 24 КиБ",
+        L10nKey::ReviewGitLabel => "Область Git",
+        L10nKey::ReviewWorking => "Рабочее дерево",
+        L10nKey::ReviewLast => "Последний коммит",
+        L10nKey::ReviewCommit => "Коммит",
+        L10nKey::ReviewRange => "Диапазон",
+        L10nKey::ReviewBranch => "Базовая ветка",
+        L10nKey::ReviewFiles => "Файлы",
+        L10nKey::ReviewFilesHint => "Пути изменений от текущего каталога, по одному на строку",
+        L10nKey::ReviewDialogScopeLabel => "Контекст беседы",
+        L10nKey::ReviewDialogScopeRecent => "Недавние сообщения",
+        L10nKey::ReviewDialogScopeFull => "Весь сеанс (с лимитом)",
         L10nKey::ReviewDialogFocusLabel => "Дополнительный фокус (необязательно)",
         L10nKey::ReviewDialogFocusPlaceholder => {
             "Необязательно: укажите ключевые риски или ограничения (Enter для запуска)"
@@ -2577,7 +2623,35 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::ReviewBannerFrom => "Из {origin} ({agent})",
         L10nKey::ReviewBannerContextDoc => "Контекст",
         L10nKey::ReviewBannerPlanDoc => "План ревью",
-        L10nKey::ReviewBannerSendBack => "Вернуть в родителя",
+        L10nKey::ReviewIssues => "Замечания",
+        L10nKey::ReviewOpen => "Открыто",
+        L10nKey::ReviewSent => "На исправлении",
+        L10nKey::ReviewVerified => "Проверено",
+        L10nKey::ReviewReopened => "Не исправлено",
+        L10nKey::ReviewUnknown => "Не проверено",
+        L10nKey::ReviewDeferred => "Отложено",
+        L10nKey::ReviewDismissed => "Ложное срабатывание",
+        L10nKey::ReviewDefer => "Отложить",
+        L10nKey::ReviewDismiss => "Отклонить",
+        L10nKey::ReviewReopen => "Открыть снова",
+        L10nKey::ReviewStop => "Не ждать",
+        L10nKey::ReviewCollect => "Прочитать итог",
+        L10nKey::ReviewRecheck => "Перепроверить",
+        L10nKey::ReviewSendAll => "Отправить весь план",
+        L10nKey::ReviewSendSelected => "Отправить выбранное",
+        L10nKey::ReviewClean => "Замечаний нет.",
+        L10nKey::ReviewUnstructured => {
+            "Нет корректных номеров. Отправка всего плана запросит исправление всех замечаний."
+        }
+        L10nKey::ReviewChecking => "Ожидание проверки",
+        L10nKey::ReviewSelectionHint => {
+            "Выберите замечания. После исправлений в исходном сеансе запустите повторную проверку."
+        }
+        L10nKey::ReviewLatest => "Последний отчёт",
+        L10nKey::ReviewInvalidResult => {
+            "Проверьте номера, выводы и обоснования. Дополните ответ и повторите чтение."
+        }
+        L10nKey::ReviewResultReady => "Повторная проверка сохранена. Откройте замечания.",
         L10nKey::ReviewDocMissing => "Документ ревью не найден: {path}",
         L10nKey::ReviewParentClosed => "Родительская сессия закрыта",
         L10nKey::ReviewPlanEmpty => "План ревью ещё не извлечён; дождитесь завершения ответа",

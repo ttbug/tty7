@@ -11,30 +11,28 @@ use crate::core::agent_history::{
     Roots, SessionKey, extract_session_context, latest_assistant_reply,
 };
 use crate::core::cli_agent::{AgentStatus, CLIAgent};
-use crate::core::config::Config;
-use crate::core::handoff::compact_label;
+use crate::core::handoff::{compact_label, relay_prompt, relay_result};
 use crate::core::machine::TabId;
 use crate::core::review::{
-    ReviewContextDocInput, ReviewLink, ReviewScope, build_review_context_markdown,
-    build_review_guide_prompt, build_review_plan_markdown, build_send_back_fix_prompt,
+    GitScope, MAX_REVIEW_DIFF_BYTES, ReviewBinding, ReviewContextDocInput, ReviewGit, ReviewLink,
+    ReviewScope, build_review_context_markdown, build_review_guide_prompt,
+    build_review_plan_markdown, build_send_back_fix_prompt, collect_review_git,
     extract_review_plan_from_terminal_diff, extract_terminal_context_lines,
     review_context_relative_path, review_plan_relative_path,
 };
-use crate::core::worktree::setup;
 use crate::terminal::view::TerminalView;
 use crate::ui::app::{Tab, Tty7App, new_terminal};
 use crate::ui::dialog::{self, Tone};
+use crate::ui::handoff_prompt::relay_busy;
 use crate::ui::host_ops::{HostOps, SharedHost};
 use crate::ui::i18n::{L10nKey, t, t_fmt};
-use crate::ui::pane::{Pane, PaneSlot};
+use crate::ui::pane::Pane;
 use crate::ui::right_panel::{META, TEXT};
 
 const REVIEW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const REVIEW_SETTLE_DELAY: Duration = Duration::from_millis(800);
 const REVIEW_QUIET_TICKS: u32 = 32; // ~8.0s of quiet output for unhooked agents
 const REVIEW_HOOK_GRACE: Duration = Duration::from_secs(15);
-const REVIEW_GUIDE_WAIT: Duration = Duration::from_secs(12);
-const REVIEW_GUIDE_SETTLE: Duration = Duration::from_millis(1200);
 
 pub(crate) struct ReviewPrompt {
     source_tab_id: TabId,
@@ -43,6 +41,8 @@ pub(crate) struct ReviewPrompt {
     agents: Vec<CLIAgent>,
     selected: usize,
     scope: ReviewScope,
+    git_scope: GitScope,
+    git_input: Entity<InputState>,
     focus: Entity<InputState>,
     _sub: Subscription,
 }
@@ -67,7 +67,7 @@ fn should_trigger_quiet_review_capture(
     now_lines: &[String],
     last_quiet_capture_lines: &[String],
 ) -> bool {
-    if has_rich || status == Some(AgentStatus::Working) {
+    if has_rich || relay_busy(status) {
         return false;
     }
     let supports_hooks = crate::core::agent_hooks::HookAgent::of_detected(agent).is_some();
@@ -83,7 +83,7 @@ fn should_trigger_quiet_review_capture(
 #[derive(Clone, Copy)]
 enum ReviewPlanAction {
     OpenDoc,
-    SendBackToParent,
+    Issues,
 }
 
 fn unix_secs_now() -> u64 {
@@ -215,6 +215,8 @@ impl Tty7App {
             agents,
             selected,
             scope: ReviewScope::Recent,
+            git_scope: GitScope::Working,
+            git_input: cx.new(|cx| InputState::new(window, cx).multi_line(true).auto_grow(1, 3)),
             focus,
             _sub: sub,
         });
@@ -247,10 +249,11 @@ impl Tty7App {
         };
         self.start_independent_review(
             source_index,
-            prompt.source_pane,
+            prompt.source_pane.clone(),
             target_agent,
             scope,
             focus,
+            Some(prompt),
             window,
             cx,
         );
@@ -264,6 +267,7 @@ impl Tty7App {
         target_agent: CLIAgent,
         scope: ReviewScope,
         focus: Option<String>,
+        custom: Option<ReviewPrompt>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -287,6 +291,7 @@ impl Tty7App {
             let tail_count = match scope {
                 ReviewScope::Recent => 200,
                 ReviewScope::FullSession => 800,
+                ReviewScope::None => 0,
             };
             (
                 view.host(cx),
@@ -296,7 +301,11 @@ impl Tty7App {
                 view.agent(),
                 view.agent_session().and_then(|s| s.session_id),
                 view.remote_context().is_none(),
-                view.snapshot_tail_lines(tail_count),
+                if tail_count == 0 {
+                    Vec::new()
+                } else {
+                    view.snapshot_tail_lines(tail_count)
+                },
             )
         };
 
@@ -321,23 +330,16 @@ impl Tty7App {
         let rel_display = rel_context_path.to_string_lossy().into_owned();
 
         let Some(host) = host else {
-            self.finish_review_launch(
-                seq,
-                source_tab_id,
-                source_agent,
-                target_agent,
-                origin_label,
-                scope,
-                focus,
-                spawn_cwd,
-                shell,
-                full_context_path,
-                rel_display,
-                now_secs,
-                window,
-                cx,
-            );
+            window.push_notification(t(L10nKey::RelayUnavailable), cx);
             return;
+        };
+        let source_view = source.read(cx);
+        let binding = ReviewBinding {
+            host_id: source_view.host_id().0,
+            source_pane: source_view.pane_id,
+            source_session: source_session_id.clone(),
+            source_cwd: host_cwd.clone(),
+            review_pane: None,
         };
 
         let doc_path_for_task = full_context_path.clone();
@@ -345,13 +347,22 @@ impl Tty7App {
         let focus_for_task = focus.clone();
         let cwd_for_task = host_cwd.clone();
 
+        let task =
+            (scope != ReviewScope::None).then(|| self.task_source(source_tab_id, source_view));
+        let preview = custom.is_some();
+        let (git_scope, git_input) = custom
+            .as_ref()
+            .map(|p| (p.git_scope, p.git_input.read(cx).value().to_string()))
+            .unwrap_or_default();
+        cx.notify();
         HostOps::run_in(
-            host,
+            host.clone(),
             window,
             cx,
             move |h| {
                 let mut session_ctx = None;
-                if is_local
+                if scope != ReviewScope::None
+                    && is_local
                     && let (Some(agent), Some(sid), Some(roots)) =
                         (source_agent, source_session_id.as_deref(), Roots::local())
                 {
@@ -365,91 +376,155 @@ impl Tty7App {
                     )
                     .map(|snap| snap.to_markdown());
                 }
-                if session_ctx.is_none() {
+                let native = session_ctx.is_some();
+                if session_ctx.is_none() && scope != ReviewScope::None {
                     let max_lines = match scope {
                         ReviewScope::Recent => 180,
                         ReviewScope::FullSession => 600,
+                        ReviewScope::None => 0,
                     };
                     session_ctx = extract_terminal_context_lines(&tail_lines, max_lines);
                 }
 
-                let run_git = |cwd: &Path, args: &[&str]| {
-                    h.git(cwd, args)
-                        .ok()
-                        .filter(|o| o.success())
-                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                        .filter(|s| !s.trim().is_empty())
+                let source = if native {
+                    L10nKey::RelayTranscript
+                } else if session_ctx.is_some() {
+                    L10nKey::RelayTerminal
+                } else {
+                    L10nKey::RelayNoContext
                 };
-                let (git_status, git_diff_stat, git_diff, git_recent_log) =
-                    match cwd_for_task.as_deref() {
-                        Some(cwd) => {
-                            let status = run_git(cwd, &["status", "--short"]);
-                            let stat = run_git(cwd, &["diff", "--stat"]);
-                            let diff = run_git(cwd, &["diff", "HEAD"]).or_else(|| {
-                                let cached = run_git(cwd, &["diff", "--cached"]);
-                                let unstaged = run_git(cwd, &["diff"]);
-                                match (cached, unstaged) {
-                                    (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
-                                    (Some(a), None) => Some(a),
-                                    (None, Some(b)) => Some(b),
-                                    (None, None) => None,
-                                }
-                            });
-                            let log = if scope == ReviewScope::FullSession {
-                                run_git(cwd, &["log", "--oneline", "-n", "10"])
-                            } else if diff.is_none() {
-                                run_git(cwd, &["log", "-n", "3", "--stat"])
-                            } else {
-                                None
-                            };
-                            (status, stat, diff, log)
-                        }
-                        None => (None, None, None, None),
-                    };
-
+                let (shared, unavailable) = task.map(|t| t.render(h, None)).unwrap_or_default();
+                let inherited = !shared.is_empty();
+                if inherited {
+                    session_ctx = Some(format!(
+                        "### 共享任务上下文（仅作背景，以本次审查范围为准）\n\n{shared}{}",
+                        session_ctx.unwrap_or_default()
+                    ));
+                }
+                let snapshot = cwd_for_task
+                    .as_deref()
+                    .and_then(|cwd| collect_review_git(h, cwd, git_scope, &git_input).ok());
+                let git_available = snapshot.is_some();
+                let git = match snapshot {
+                    Some(git) => git,
+                    None if git_scope == GitScope::Working => ReviewGit {
+                        target: "Git 数据不可用".into(),
+                        ..Default::default()
+                    },
+                    None => return None,
+                };
+                let untracked = git.status.lines().filter(|l| l.starts_with("?? ")).count();
+                let bytes = git.diff.trim().len();
                 let markdown = build_review_context_markdown(&ReviewContextDocInput {
                     source_agent,
                     reviewer_agent: target_agent,
-                    source_label: &origin_for_task,
+                    source_label: if scope == ReviewScope::None {
+                        ""
+                    } else {
+                        &origin_for_task
+                    },
                     cwd: cwd_for_task.as_deref(),
                     scope,
                     focus: focus_for_task.as_deref(),
                     session_context_markdown: session_ctx.as_deref(),
-                    git_status: git_status.as_deref(),
-                    git_diff_stat: git_diff_stat.as_deref(),
-                    git_diff: git_diff.as_deref(),
-                    git_recent_log: git_recent_log.as_deref(),
+                    git_status: Some(&git.status),
+                    git_diff_stat: Some(&git.stat),
+                    git_diff: Some(&git.diff),
+                    git_target: &git.target,
                     unix_secs: now_secs,
                 });
-                if let Some(parent) = doc_path_for_task.parent() {
-                    h.create_dir(parent, true).map_err(|e| e.to_string())?;
-                }
-                h.write_file(&doc_path_for_task, markdown.as_bytes())
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>(doc_path_for_task)
+                Some((
+                    markdown,
+                    source,
+                    untracked,
+                    bytes,
+                    git_available,
+                    inherited,
+                    unavailable,
+                ))
             },
             move |app, result, window, cx| {
-                if let Err(err) = result {
-                    log::warn!("review context write failed: {err}");
-                    window
-                        .push_notification(t_fmt(L10nKey::ReviewDocMissing, &[("path", &err)]), cx);
-                }
-                app.finish_review_launch(
-                    seq,
-                    source_tab_id,
-                    source_agent,
-                    target_agent,
-                    origin_label,
-                    scope,
-                    focus,
-                    spawn_cwd,
-                    shell,
-                    full_context_path,
-                    rel_display,
-                    now_secs,
-                    window,
-                    cx,
+                let Some((
+                    markdown,
+                    source,
+                    untracked,
+                    bytes,
+                    git_available,
+                    inherited,
+                    unavailable,
+                )) = result
+                else {
+                    window.push_notification(t(L10nKey::ReviewInvalidGit), cx);
+                    if let Some(prompt) = custom
+                        && app.review_prompt.is_none()
+                        && app.relay_preview.is_none()
+                        && app.review_seq == seq
+                    {
+                        prompt
+                            .git_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                        app.review_prompt = Some(prompt);
+                        cx.notify();
+                    }
+                    return;
+                };
+                let launch = Box::new(
+                    move |app: &mut Tty7App, window: &mut Window, cx: &mut Context<Tty7App>| {
+                        app.finish_review_launch(
+                            seq,
+                            binding,
+                            source_tab_id,
+                            source_agent,
+                            target_agent,
+                            origin_label,
+                            scope,
+                            focus,
+                            spawn_cwd,
+                            shell,
+                            full_context_path,
+                            rel_display,
+                            now_secs,
+                            window,
+                            cx,
+                        );
+                    },
                 );
+                let mut summary = format!(
+                    "{} · {} · Diff {} B",
+                    target_agent.display_name(),
+                    t(source),
+                    bytes
+                );
+                if inherited {
+                    summary.push_str(&format!(" · {}", t(L10nKey::RelayTaskIncluded)));
+                }
+                if unavailable {
+                    summary.push_str(&format!(" · {}", t(L10nKey::RelayTaskUnavailable)));
+                }
+                if !git_available {
+                    summary.push_str(&format!(" · {}", t(L10nKey::RelayNoGit)));
+                }
+                if bytes > MAX_REVIEW_DIFF_BYTES {
+                    summary.push_str(&format!(" · {}", t(L10nKey::ReviewDiffCut)));
+                }
+                if untracked > 0 {
+                    summary.push_str(&format!(" · {untracked} {}", t(L10nKey::RelayUntracked)));
+                }
+                let input = crate::ui::relay_preview::preview_input(markdown, window, cx);
+                let draft = crate::ui::relay_preview::RelayPreview {
+                    host,
+                    path: doc_path_for_task,
+                    summary,
+                    launch,
+                    handoff: None,
+                    input,
+                };
+                if !preview && !unavailable {
+                    let content = draft.input.read(cx).value().to_string();
+                    app.write_relay(draft, content, window, cx);
+                    return;
+                }
+                app.show_relay_preview(draft, window, cx);
             },
         );
     }
@@ -458,6 +533,7 @@ impl Tty7App {
     fn finish_review_launch(
         &mut self,
         seq: u64,
+        mut binding: ReviewBinding,
         source_tab_id: TabId,
         source_agent: Option<CLIAgent>,
         target_agent: CLIAgent,
@@ -509,38 +585,9 @@ impl Tty7App {
             }
         };
 
-        let guide = build_review_guide_prompt(&rel_context_display, focus.as_deref());
-        let overrides = &cx.global::<Config>().agent_launch;
-        if target_agent.prompt_args(&guide).is_some() {
-            let cmd = setup::agent_line(target_agent, &guide, overrides);
-            crate::ui::agent_launch::run_when_ready(&new_slot, cmd, cx);
-        } else {
-            let cmd = target_agent.launch_command(overrides);
-            crate::ui::agent_launch::run_when_ready(&new_slot, cmd, cx);
-            if let PaneSlot::Ready(view) = &new_slot {
-                let view = view.downgrade();
-                let guide = guide.clone();
-                cx.spawn(async move |_, cx| {
-                    let deadline = std::time::Instant::now() + REVIEW_GUIDE_WAIT;
-                    loop {
-                        let ready = view
-                            .read_with(cx, |v, _| v.agent() == Some(target_agent))
-                            .unwrap_or(false);
-                        if ready {
-                            cx.background_executor().timer(REVIEW_GUIDE_SETTLE).await;
-                            let _ = view.read_with(cx, |v, _| v.send_agent_prompt(&guide));
-                            break;
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            break;
-                        }
-                        cx.background_executor().timer(REVIEW_POLL_INTERVAL).await;
-                    }
-                })
-                .detach();
-            }
-        }
-
+        let id = format!("review-{created_at}-{seq}");
+        let guide = relay_prompt(&build_review_guide_prompt(&rel_context_display, None), &id);
+        crate::ui::handoff_prompt::launch_relay(&new_slot, target_agent, guide, window, cx);
         let review_pane = new_slot.terminal().cloned();
         let before_lines = review_pane
             .as_ref()
@@ -574,8 +621,10 @@ impl Tty7App {
         self.active = insert_at;
         self.sidebar_reveal.set(Some(new_tab_id));
 
+        binding.review_pane = review_pane.as_ref().map(|p| p.read(cx).pane_id);
         self.review_links.push(ReviewLink {
-            id: format!("review-{created_at}-{seq}"),
+            id,
+            binding: Some(binding),
             source_tab_id,
             review_tab_id: new_tab_id,
             source_agent,
@@ -585,6 +634,7 @@ impl Tty7App {
             focus,
             context_path: full_context_path.clone(),
             plan_path: None,
+            progress: Default::default(),
             created_at,
         });
 
@@ -597,7 +647,7 @@ impl Tty7App {
         }
     }
 
-    fn start_review_plan_watcher(
+    pub(super) fn start_review_plan_watcher(
         &mut self,
         review_tab_id: TabId,
         review_pane: Entity<TerminalView>,
@@ -605,6 +655,15 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(link) = self.review_link_for_tab(review_tab_id) else {
+            return;
+        };
+        let round = link.progress.round;
+        let baseline = if link.progress.checking {
+            review_pane.read(cx).agent_session().map_or(0, |s| s.turns)
+        } else {
+            0
+        };
         self.pending_review_plans.insert(
             review_tab_id,
             PendingReviewPlan {
@@ -612,7 +671,7 @@ impl Tty7App {
                 before_lines: before_lines.clone(),
                 capturing: false,
                 started_at: std::time::Instant::now(),
-                captured_turns: 0,
+                captured_turns: baseline,
                 last_quiet_capture_lines: Vec::new(),
             },
         );
@@ -638,6 +697,12 @@ impl Tty7App {
                     let Some(link) = app.review_link_for_tab(review_tab_id) else {
                         return Some(WatcherTick::Closed);
                     };
+                    if link.progress.round != round {
+                        return None;
+                    }
+                    if link.plan_path.is_some() && !link.progress.checking {
+                        return Some(WatcherTick::Closed);
+                    }
                     let reviewer_agent = link.reviewer_agent;
                     let pending = app.pending_review_plans.get(&review_tab_id)?;
                     if pending.capturing {
@@ -667,7 +732,7 @@ impl Tty7App {
                         quiet_ticks = 0;
                         return Some(WatcherTick::Wait);
                     }
-                    if status == Some(AgentStatus::Working) {
+                    if relay_busy(status) {
                         saw_output = true;
                         quiet_ticks = 0;
                         return Some(WatcherTick::Wait);
@@ -702,9 +767,12 @@ impl Tty7App {
                         cx.background_executor().timer(REVIEW_SETTLE_DELAY).await;
                         let _ = this.update_in(cx, |app, window, cx| {
                             if app
-                                .pending_review_plans
-                                .get(&review_tab_id)
-                                .is_some_and(|p| !p.capturing)
+                                .review_link_for_tab(review_tab_id)
+                                .is_some_and(|link| link.progress.round == round)
+                                && app
+                                    .pending_review_plans
+                                    .get(&review_tab_id)
+                                    .is_some_and(|p| !p.capturing)
                             {
                                 app.capture_review_plan(review_tab_id, None, window, cx);
                             }
@@ -714,7 +782,12 @@ impl Tty7App {
                     Ok(Some(WatcherTick::Wait)) => continue,
                     Ok(Some(WatcherTick::Closed)) => {
                         let _ = this.update(cx, |app, _| {
-                            app.pending_review_plans.remove(&review_tab_id);
+                            if app
+                                .review_link_for_tab(review_tab_id)
+                                .is_none_or(|link| link.progress.round == round)
+                            {
+                                app.pending_review_plans.remove(&review_tab_id);
+                            }
                         });
                         break;
                     }
@@ -723,6 +796,15 @@ impl Tty7App {
             }
         })
         .detach();
+    }
+
+    pub(super) fn refresh_review_issues(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_review_plan(id, Some(ReviewPlanAction::Issues), window, cx);
     }
 
     fn capture_review_plan(
@@ -735,28 +817,27 @@ impl Tty7App {
         let Some(link) = self.review_link_for_tab(review_tab_id).cloned() else {
             return;
         };
-        if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
-            if pending.capturing && after_action.is_none() {
-                return;
-            }
-            pending.capturing = true;
+        if let (Some(path), Some(ReviewPlanAction::OpenDoc)) = (&link.plan_path, after_action) {
+            self.open_review_doc(path.clone(), window, cx);
+            return;
         }
+        if link.plan_path.is_some() && !link.progress.checking {
+            if after_action.is_some() {
+                self.show_review_issues(review_tab_id, window, cx);
+            }
+            return;
+        }
+        let Some(review_view) = self.bound_reviewer(&link, cx) else {
+            if after_action.is_some() {
+                window.push_notification(t(L10nKey::RelayChanged), cx);
+            }
+            return;
+        };
         let before_lines = self
             .pending_review_plans
             .get(&review_tab_id)
             .map(|p| p.before_lines.clone())
             .unwrap_or_default();
-
-        let review_view = self
-            .tabs
-            .iter()
-            .find(|t| t.tree_id.get() == review_tab_id)
-            .and_then(|t| t.pane.focused_or_first(window, cx));
-
-        let Some(review_view) = review_view else {
-            self.pending_review_plans.remove(&review_tab_id);
-            return;
-        };
 
         let (host, session_id, current_turns, is_working, is_local, after_lines) = {
             let view = review_view.read(cx);
@@ -765,21 +846,28 @@ impl Tty7App {
                 view.host(cx),
                 session.as_ref().and_then(|s| s.session_id.clone()),
                 session.as_ref().map_or(0, |s| s.turns),
-                session
-                    .as_ref()
-                    .is_some_and(|s| s.status == AgentStatus::Working),
+                relay_busy(session.as_ref().map(|s| s.status)),
                 view.remote_context().is_none(),
                 view.snapshot_tail_lines(1500),
             )
         };
 
-        if after_action.is_none() && is_working {
-            if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
-                pending.capturing = false;
+        if is_working {
+            if after_action.is_some() {
+                window.push_notification(t(L10nKey::RelayBusy), cx);
             }
             return;
         }
-
+        if self
+            .pending_review_plans
+            .get(&review_tab_id)
+            .is_some_and(|p| p.capturing)
+        {
+            if after_action.is_some() {
+                window.push_notification(t(L10nKey::ReviewPlanEmpty), cx);
+            }
+            return;
+        }
         let mut plan_body = None;
         if is_local && let (Some(sid), Some(roots)) = (session_id.as_deref(), Roots::local()) {
             plan_body = latest_assistant_reply(
@@ -790,51 +878,61 @@ impl Tty7App {
                 },
             );
         }
-        if plan_body.is_none() {
-            plan_body = extract_review_plan_from_terminal_diff(&before_lines, &after_lines);
-        }
-
-        let Some(plan_body) = plan_body.filter(|s| !s.trim().is_empty()) else {
+        let tag = link.result_tag();
+        let Some(plan_body) = plan_body
+            .as_deref()
+            .and_then(|body| relay_result(body, &tag))
+            .map(str::to_owned)
+            .or_else(|| {
+                extract_review_plan_from_terminal_diff(&before_lines, &after_lines)
+                    .and_then(|text| relay_result(&text, &tag).map(str::to_owned))
+            })
+        else {
             if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
-                pending.capturing = false;
+                pending.captured_turns = current_turns;
+                pending.last_quiet_capture_lines = after_lines;
             }
-            if let Some(action) = after_action {
-                if let Some(existing_path) = link.plan_path.filter(|p| !is_local || p.exists()) {
-                    match action {
-                        ReviewPlanAction::OpenDoc => {
-                            self.open_review_doc(existing_path, window, cx);
-                        }
-                        ReviewPlanAction::SendBackToParent => {
-                            self.deliver_review_plan_to_parent(
-                                review_tab_id,
-                                existing_path,
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                } else {
-                    window.push_notification(t(L10nKey::ReviewPlanEmpty), cx);
-                }
+            if after_action.is_some() {
+                window.push_notification(t(L10nKey::ReviewPlanEmpty), cx);
             }
             return;
         };
-
-        let plan_path = link
-            .plan_path
-            .clone()
-            .unwrap_or_else(|| review_plan_relative_path(&link.context_path));
-        let plan_markdown = build_review_plan_markdown(
-            &link.source_label,
-            link.reviewer_agent,
-            &plan_body,
-            unix_secs_now(),
-        );
+        let recheck = link.progress.checking;
+        let mut progress = link.progress.clone();
+        let mut plan_path = review_plan_relative_path(&link.context_path);
+        if recheck {
+            if !progress.apply_recheck(&plan_body) {
+                if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
+                    pending.captured_turns = current_turns;
+                    pending.last_quiet_capture_lines = after_lines;
+                }
+                window.push_notification(t(L10nKey::ReviewInvalidResult), cx);
+                return;
+            }
+            plan_path.set_extension(format!("check-{}.md", progress.round));
+            progress.latest_report = Some(plan_path.clone());
+        } else {
+            progress = crate::core::review::ReviewProgress::from_report(&plan_body, session_id);
+        }
+        if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
+            pending.capturing = true;
+        }
+        let plan_markdown = if recheck {
+            format!("# 复审 #{}\n\n{}\n", progress.round, plan_body)
+        } else {
+            build_review_plan_markdown(
+                &link.source_label,
+                link.reviewer_agent,
+                &plan_body,
+                unix_secs_now(),
+            )
+        };
 
         let Some(host) = host else {
             if let Some(pending) = self.pending_review_plans.get_mut(&review_tab_id) {
                 pending.capturing = false;
             }
+            window.push_notification(t(L10nKey::RelayUnavailable), cx);
             return;
         };
 
@@ -853,19 +951,27 @@ impl Tty7App {
                 Ok::<_, String>(path_for_task)
             },
             move |app, result, window, cx| {
+                if app
+                    .review_link_for_tab(review_tab_id)
+                    .is_none_or(|l| l.result_tag() != tag)
+                {
+                    return;
+                }
                 if !app.tabs.iter().any(|t| t.tree_id.get() == review_tab_id) {
                     app.pending_review_plans.remove(&review_tab_id);
+                    return;
                 } else if let Some(pending) = app.pending_review_plans.get_mut(&review_tab_id) {
                     pending.capturing = false;
-                    if result.is_ok() {
-                        pending.captured_turns = pending.captured_turns.max(current_turns);
-                        pending.last_quiet_capture_lines = quiet_snapshot;
-                    }
+                    pending.captured_turns = pending.captured_turns.max(current_turns);
+                    pending.last_quiet_capture_lines = quiet_snapshot;
                 }
                 match result {
                     Ok(written_path) => {
                         if let Some(l) = app.review_link_for_tab_mut(review_tab_id) {
-                            l.plan_path = Some(written_path.clone());
+                            if !recheck {
+                                l.plan_path = Some(written_path.clone());
+                            }
+                            l.progress = progress;
                         }
                         app.save_session(cx);
                         cx.notify();
@@ -873,13 +979,11 @@ impl Tty7App {
                             Some(ReviewPlanAction::OpenDoc) => {
                                 app.open_review_doc(written_path, window, cx);
                             }
-                            Some(ReviewPlanAction::SendBackToParent) => {
-                                app.deliver_review_plan_to_parent(
-                                    review_tab_id,
-                                    written_path,
-                                    window,
-                                    cx,
-                                );
+                            Some(ReviewPlanAction::Issues) => {
+                                app.show_review_issues(review_tab_id, window, cx)
+                            }
+                            None if recheck => {
+                                window.push_notification(t(L10nKey::ReviewResultReady), cx);
                             }
                             None => {}
                         }
@@ -947,56 +1051,96 @@ impl Tty7App {
         self.capture_review_plan(review_tab_id, Some(ReviewPlanAction::OpenDoc), window, cx);
     }
 
-    pub(crate) fn send_review_plan_to_parent(
-        &mut self,
-        review_tab_id: TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(link) = self.review_link_for_tab(review_tab_id).cloned() else {
-            return;
-        };
-        if !self
-            .tabs
-            .iter()
-            .any(|t| t.tree_id.get() == link.source_tab_id)
-        {
-            window.push_notification(t(L10nKey::ReviewParentClosed), cx);
-            return;
-        }
-        self.capture_review_plan(
-            review_tab_id,
-            Some(ReviewPlanAction::SendBackToParent),
-            window,
-            cx,
-        );
-    }
-
-    fn deliver_review_plan_to_parent(
-        &mut self,
-        review_tab_id: TabId,
-        plan_path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(link) = self.review_link_for_tab(review_tab_id).cloned() else {
-            return;
-        };
-        let Some(parent_idx) = self
+    pub(super) fn bound_parent(
+        &self,
+        link: &ReviewLink,
+        cx: &App,
+    ) -> Result<(usize, Entity<TerminalView>), L10nKey> {
+        let parent_idx = self
             .tabs
             .iter()
             .position(|t| t.tree_id.get() == link.source_tab_id)
-        else {
-            window.push_notification(t(L10nKey::ReviewParentClosed), cx);
+            .ok_or(L10nKey::ReviewParentClosed)?;
+        let binding = link.binding.as_ref().ok_or(L10nKey::RelayChanged)?;
+        let parent = self.tabs[parent_idx]
+            .pane
+            .terminals()
+            .into_iter()
+            .find(|pane| {
+                let view = pane.read(cx);
+                let session = view.agent_session();
+                view.agent().is_some()
+                    && view.agent() == link.source_agent
+                    && binding.matches_source(
+                        view.host_id().0,
+                        view.pane_id,
+                        view.host_cwd().as_deref(),
+                        session.as_ref().and_then(|s| s.session_id.as_deref()),
+                    )
+            });
+        let parent = parent.ok_or(L10nKey::RelayChanged)?;
+        if relay_busy(parent.read(cx).agent_session().map(|s| s.status)) {
+            return Err(L10nKey::RelayBusy);
+        }
+        Ok((parent_idx, parent))
+    }
+
+    pub(super) fn deliver_review_plan_to_parent(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(link) = self.review_link_for_tab(id) else {
             return;
         };
-        let rel_plan = display_review_rel_path(&plan_path);
-        let prompt = build_send_back_fix_prompt(&rel_plan);
-        self.activate(parent_idx, window, cx);
-        if let Some(parent_pane) = self.tabs[parent_idx].pane.focused_or_first(window, cx) {
-            parent_pane.read(cx).send_agent_prompt(&prompt);
-            window.push_notification(t(L10nKey::ReviewSentBackNotice), cx);
+        let Some(path) = link.plan_path.as_ref() else {
+            return;
+        };
+        let Some(reviewer) = self.bound_reviewer(link, cx) else {
+            window.push_notification(t(L10nKey::RelayChanged), cx);
+            return;
+        };
+        if link.progress.checking || relay_busy(reviewer.read(cx).agent_session().map(|s| s.status))
+        {
+            window.push_notification(t(L10nKey::RelayBusy), cx);
+            return;
         }
+        let (parent_idx, parent) = match self.bound_parent(link, cx) {
+            Ok(pair) => pair,
+            Err(key) => {
+                window.push_notification(t(key), cx);
+                return;
+            }
+        };
+        if parent.read(cx).host_id().is_local() && !path.is_file() {
+            window.push_notification(
+                t_fmt(
+                    L10nKey::ReviewDocMissing,
+                    &[("path", &path.display().to_string())],
+                ),
+                cx,
+            );
+            return;
+        }
+        let rel = display_review_rel_path(path);
+        let prompt = if link.progress.items.is_empty() && !link.progress.clean {
+            build_send_back_fix_prompt(&rel)
+        } else if let Some(prompt) = link.progress.fix_prompt(&rel) {
+            prompt
+        } else {
+            return;
+        };
+        self.review_issues = None;
+        self.activate(parent_idx, window, cx);
+        window.focus(&parent.read(cx).focus_handle.clone(), cx);
+        parent.read(cx).send_agent_prompt(&prompt);
+        if let Some(l) = self.review_link_for_tab_mut(id) {
+            l.progress.mark_sent();
+        }
+        self.save_session(cx);
+        cx.notify();
+        window.push_notification(t(L10nKey::ReviewSentBackNotice), cx);
     }
 
     pub(crate) fn render_review_prompt_overlay(
@@ -1059,6 +1203,7 @@ impl Tty7App {
             [
                 (ReviewScope::Recent, L10nKey::ReviewDialogScopeRecent),
                 (ReviewScope::FullSession, L10nKey::ReviewDialogScopeFull),
+                (ReviewScope::None, L10nKey::RelayNoContext),
             ]
             .into_iter()
             .enumerate()
@@ -1066,6 +1211,7 @@ impl Tty7App {
                 let selected = p.scope == scope_val;
                 h_flex()
                     .id(("review-scope-pill", idx))
+                    .debug_selector(move || format!("review-scope-{idx}"))
                     .items_center()
                     .h(px(30.))
                     .px(px(10.))
@@ -1101,16 +1247,74 @@ impl Tty7App {
             }),
         );
 
+        let git_pills = h_flex().flex_wrap().gap(px(6.)).children(
+            [
+                (GitScope::Working, L10nKey::ReviewWorking),
+                (GitScope::Last, L10nKey::ReviewLast),
+                (GitScope::Commit, L10nKey::ReviewCommit),
+                (GitScope::Range, L10nKey::ReviewRange),
+                (GitScope::Branch, L10nKey::ReviewBranch),
+                (GitScope::Files, L10nKey::ReviewFiles),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (scope, key))| {
+                let selected = p.git_scope == scope;
+                h_flex()
+                    .id(("review-git", i))
+                    .debug_selector(move || format!("review-git-{i}"))
+                    .cursor_pointer()
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(crate::ui::rounding::ROW_RADIUS)
+                    .border_1()
+                    .border_color(if selected { success } else { cx.theme().border })
+                    .bg(if selected {
+                        success.opacity(0.14)
+                    } else {
+                        dialog::well_fill(cx)
+                    })
+                    .text_size(rems(TEXT))
+                    .text_color(if selected { fg } else { muted })
+                    .child(t(key))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(p) = this.review_prompt.as_mut()
+                            && p.git_scope != scope
+                        {
+                            p.git_scope = scope;
+                            p.git_input.update(cx, |state, cx| {
+                                state.set_value("", window, cx);
+                                if !matches!(scope, GitScope::Working | GitScope::Last) {
+                                    state.focus(window, cx);
+                                }
+                            });
+                            cx.notify();
+                        }
+                    }))
+            }),
+        );
+        let hint = match p.git_scope {
+            GitScope::Working | GitScope::Last => None,
+            GitScope::Commit => Some("SHA / HEAD~1"),
+            GitScope::Range => Some("base..end"),
+            GitScope::Branch => Some("main / origin/main → HEAD"),
+            GitScope::Files => Some(t(L10nKey::ReviewFilesHint)),
+        };
         let card = dialog::card(
             "review-prompt-card",
             t(L10nKey::ReviewDialogTitle),
-            480.,
+            580.,
             cx,
         )
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .max_h(gpui::relative(0.85))
+        .max_w(gpui::relative(0.94))
         .child(dialog::header(t(L10nKey::ReviewDialogTitle), cx))
         .child(
             dialog::body()
+                .id("review-scroll")
+                .overflow_y_scroll()
+                .min_h_0()
                 .child(
                     div()
                         .truncate()
@@ -1130,6 +1334,15 @@ impl Tty7App {
                         .child(dialog::label(t(L10nKey::ReviewDialogScopeLabel), cx))
                         .child(scope_pills),
                 )
+                .child(
+                    v_flex()
+                        .gap(px(6.))
+                        .child(dialog::label(t(L10nKey::ReviewGitLabel), cx))
+                        .child(git_pills),
+                )
+                .when_some(hint, |body, hint| {
+                    body.child(dialog::labelled(hint, Input::new(&p.git_input), cx))
+                })
                 .child(dialog::labelled(
                     t(L10nKey::ReviewDialogFocusLabel),
                     Input::new(&p.focus),
@@ -1149,7 +1362,7 @@ impl Tty7App {
                 ))
                 .child(dialog::button(
                     "review-confirm",
-                    t(L10nKey::ReviewDialogConfirm),
+                    t(L10nKey::RelayPreviewButton),
                     Tone::Primary,
                     true,
                     rungs,
@@ -1202,6 +1415,12 @@ impl Tty7App {
         );
         let context_path = link.context_path.clone();
         let has_plan = link.plan_path.is_some();
+        let guide = (!has_plan && link.binding.is_some()).then(|| {
+            relay_prompt(
+                &build_review_guide_prompt(&display_review_rel_path(&context_path), None),
+                &link.id,
+            )
+        });
 
         let bar = h_flex()
             .w_full()
@@ -1265,6 +1484,20 @@ impl Tty7App {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(6.))
+                    .when_some(guide, |bar, guide| {
+                        bar.child(
+                            div()
+                                .id("review-copy-guide")
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .child(t(L10nKey::RelayCopyGuide))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        guide.clone(),
+                                    ))
+                                }),
+                        )
+                    })
                     .child(
                         h_flex()
                             .id("review-banner-context")
@@ -1336,10 +1569,22 @@ impl Tty7App {
                             .cursor_pointer()
                             .hover(|s| s.bg(success.opacity(0.24)))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.send_review_plan_to_parent(active_tab_id, window, cx);
+                                if has_plan {
+                                    this.show_review_issues(active_tab_id, window, cx);
+                                } else {
+                                    this.refresh_review_issues(active_tab_id, window, cx);
+                                }
                             }))
                             .child(Icon::new(IconName::ChevronLeft).size(px(11.)))
-                            .child(t(L10nKey::ReviewBannerSendBack)),
+                            .child(if link.progress.checking {
+                                t(L10nKey::ReviewChecking).to_string()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    t(L10nKey::ReviewIssues),
+                                    link.progress.items.len()
+                                )
+                            }),
                     ),
             );
 
@@ -1350,6 +1595,128 @@ impl Tty7App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn review_preview_inherits_only_the_confirmed_task_when_requested(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::core::handoff::{HandoffChain, HandoffNode};
+        use crate::core::task_context::TaskReceipt;
+        use crate::daemon::protocol::DaemonMsg;
+        use std::time::Instant;
+        let (app, mut vcx, mut streams) = crate::ui::app::test_window::harness_with_tabs(cx, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approved.md");
+        let doc = "### 原始需求与约束\noriginal-request\n### 验证记录\nunit-check\n## 客观 Git 变更\nold-diff";
+        std::fs::write(&path, doc).unwrap();
+        DaemonMsg::Agent(Some(CLIAgent::Codex))
+            .encode(&mut streams[1])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !app.update(&mut vcx, |app, cx| {
+            app.tabs[1].pane.terminals()[0].read(cx).agent() == Some(CLIAgent::Codex)
+        }) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.update(&mut vcx, |app, cx| {
+            let host = app.tabs[1].pane.terminals()[0].read(cx).host_id().0;
+            let nodes = app
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, tab)| HandoffNode {
+                    tab_id: tab.tree_id.get(),
+                    baton_index: i as u32 + 1,
+                    label: format!("stage {i}"),
+                    agent: Some(CLIAgent::Codex),
+                    handed_off: false,
+                    goal: None,
+                    doc_path: Some(path.clone()),
+                    receipt: (i == 1).then(|| TaskReceipt::new(host, Some(2), doc)),
+                })
+                .collect();
+            app.handoff_chains.push(HandoffChain {
+                id: "confirmed".into(),
+                nodes,
+            });
+            app.active = 1;
+            let id = app.tabs[1].tree_id.get();
+            app.handoff_chains[0].nodes[1].agent = Some(CLIAgent::Claude);
+            assert!(!app.confirm_handoff(id, cx));
+            assert!(app.handoff_chains[0].awaiting_receipt(id));
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let confirm = vcx.debug_bounds("handoff-confirm").unwrap();
+        vcx.simulate_click(confirm.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        // Wait for the mismatch notification to dismiss before retrying.
+        vcx.executor().advance_clock(Duration::from_secs(6));
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, cx| {
+            assert!(!app.handoff_chains[0].nodes[0].handed_off);
+            app.handoff_chains[0].nodes[1].agent = Some(CLIAgent::Codex);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let confirm = vcx.debug_bounds("handoff-confirm").unwrap();
+        vcx.simulate_click(confirm.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            assert!(app.handoff_chains[0].nodes[0].handed_off)
+        });
+        for scope in [ReviewScope::Recent, ReviewScope::None] {
+            app.update_in(&mut vcx, |app, window, cx| {
+                let pane = app.tabs[1].pane.terminals()[0].clone();
+                app.open_review_prompt(1, pane, window, cx);
+                app.review_prompt.as_mut().unwrap().scope = scope;
+                app.submit_review_prompt(window, cx);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                vcx.run_until_parked();
+                if let Some(text) = app.update(&mut vcx, |app, cx| {
+                    app.relay_preview
+                        .as_ref()
+                        .map(|p| p.input.read(cx).value().to_string())
+                }) {
+                    assert_eq!(
+                        text.contains("original-request"),
+                        scope == ReviewScope::Recent
+                    );
+                    assert_eq!(text.contains("unit-check"), scope == ReviewScope::Recent);
+                    assert!(!text.contains("old-diff"));
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let cancel = vcx.debug_bounds("relay-preview-cancel").unwrap();
+            vcx.simulate_click(cancel.center(), gpui::Modifiers::none());
+            vcx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn review_code_and_conversation_scopes_change_independently(cx: &mut gpui::TestAppContext) {
+        let (app, mut vcx, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
+        app.update_in(&mut vcx, |app, window, cx| {
+            let view = app.tabs[0].pane.terminals()[0].clone();
+            app.open_review_prompt(0, view, window, cx);
+        });
+        for selector in ["review-scope-2", "review-git-3"] {
+            vcx.run_until_parked();
+            let button = vcx.debug_bounds(selector).unwrap();
+            vcx.simulate_click(button.center(), gpui::Modifiers::none());
+        }
+        vcx.run_until_parked();
+        app.update(&mut vcx, |app, _| {
+            let prompt = app.review_prompt.as_ref().unwrap();
+            assert_eq!(prompt.scope, ReviewScope::None);
+            assert_eq!(prompt.git_scope, GitScope::Range);
+        });
+    }
 
     #[test]
     fn review_candidates_allow_only_configured_relay_agents_and_keep_allowed_sources() {

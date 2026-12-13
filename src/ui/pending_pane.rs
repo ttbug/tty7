@@ -40,6 +40,7 @@ pub struct PendingPane {
     pub machine: SharedString,
     pub state: PendingState,
     pub spawn: PendingSpawn,
+    pub relay: Option<(crate::core::cli_agent::CLIAgent, String)>,
     /// Retries made without anyone pressing Try Again. See
     /// [`PendingPane::next_auto_retry`].
     auto_retries: u32,
@@ -68,6 +69,7 @@ impl PendingPane {
             machine: machine.into(),
             state: PendingState::Connecting,
             spawn,
+            relay: None,
             auto_retries: 0,
         }
     }

@@ -2513,13 +2513,18 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::HandoffDialogTitle => "新しいセッションへ引き継ぐ",
         L10nKey::HandoffDialogSource => "元セッション「{origin}」",
         L10nKey::HandoffDialogInfo => {
-            "元のセッションに 3 部構成の引き継ぎ要約プロンプトを送信し、完了後に .tmp/handoffs/ へ Git 変更付きで保存して、新しいセッションへ 1 行の読み込み案内を送信します。"
+            "元のセッションに要約を依頼します。要約と Git 情報を編集し、確認後に .tmp/handoffs/ に保存して新しいセッションを開始します。"
         }
+        L10nKey::RelayNoGit => "Git 情報を取得できません",
         L10nKey::HandoffDialogTargetAgent => "引き継ぎ先 Agent（既定は現在と同じ・変更可）",
         L10nKey::HandoffDialogGoalLabel => "次の段階の目標（任意）",
         L10nKey::HandoffDialogGoalPlaceholder => "例：実装フェーズに入る、または回帰テストを追加",
         L10nKey::HandoffDialogConfirm => "新しいセッションへ引き継ぐ",
-        L10nKey::HandoffPendingNotice => "元のセッションで引き継ぎ要約を生成中…",
+        L10nKey::HandoffPendingNotice => "要件、決定、検証結果、次の作業を整理中…",
+        L10nKey::RelayTaskIncluded => "タスク情報を添付しました",
+        L10nKey::RelayTaskUnavailable => {
+            "前回の引き継ぎを確認できないため省略しました。内容をご確認ください。"
+        }
         L10nKey::HandoffFinishNow => "今すぐ引き継ぐ",
         L10nKey::HandoffBadgeReceived => "バトン #{n}",
         L10nKey::HandoffBadgePassed => "引き継ぎ済",
@@ -2528,6 +2533,24 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::HandoffBannerPrev => "前のバトン",
         L10nKey::HandoffTimelineTitle => "リレータイムライン",
         L10nKey::HandoffTimelineItem => "第 {n} 走 · {label}",
+        L10nKey::RelayUnavailable => {
+            "文書を保存できません。作業ディレクトリと接続を確認して再試行してください"
+        }
+        L10nKey::RelayBusy => "エージェントは実行中または承認待ちです。後で再試行してください",
+        L10nKey::RelayChanged => "元のペインまたはセッションを確認できません。やり直してください",
+        L10nKey::HandoffIncomplete => {
+            "今回の要約が未完了です。再試行するか、キャンセルしてやり直してください"
+        }
+        L10nKey::HandoffAwaitingReceipt => "引き継ぎ確認待ち",
+        L10nKey::HandoffConfirmReceipt => "引き継ぎを確認",
+        L10nKey::HandoffTargetUnavailable => {
+            "引き継ぎ先のペインを確認できません。対象のエージェントがそこで起動しているか確認してください。"
+        }
+        L10nKey::RelayGuideFailed => "送信未完了です。送信先を確認し、指示をコピーしてください",
+        L10nKey::RelayCopyGuide => "指示をコピー",
+        L10nKey::HandoffInProgress => {
+            "現在の引き継ぎを完了またはキャンセルし、最新のセッションから続行してください"
+        }
         L10nKey::HandoffDocMissing => "引き継ぎ文書が見つかりません：{path}",
         L10nKey::HandoffTabClosed => "前のバトンのセッションは閉じられています",
         L10nKey::HandoffPrefixContinue => "引き継ぎ · {label}",
@@ -2539,9 +2562,28 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::ReviewDialogTitle => "独立レビューを開始",
         L10nKey::ReviewDialogSource => "元セッション「{origin}」",
         L10nKey::ReviewDialogTargetAgent => "レビュー担当 Agent",
-        L10nKey::ReviewDialogScopeLabel => "コンテキスト範囲（長文による発散を防止）",
-        L10nKey::ReviewDialogScopeRecent => "直近の変更と指示（推奨）",
-        L10nKey::ReviewDialogScopeFull => "セッション全体",
+        L10nKey::RelayPreviewTitle => "送信内容の確認と編集",
+        L10nKey::RelayPreviewButton => "内容を確認",
+        L10nKey::RelayPreviewBusy => "現在のプレビューを完了してください",
+        L10nKey::RelayPreviewEmpty => "送信内容を入力してください",
+        L10nKey::RelayTerminal => "端末末尾のみ（一部省略の可能性）",
+        L10nKey::RelayTranscript => "会話記録の抜粋",
+        L10nKey::RelayNoContext => "会話記録なし",
+        L10nKey::RelayStatOnly => "Git の状態と統計のみ",
+        L10nKey::RelayUntracked => "件の未追跡ファイルはパスのみ",
+        L10nKey::ReviewInvalidGit => "リポジトリ、コミット、ブランチ、変更パスを確認してください",
+        L10nKey::ReviewDiffCut => "差分は 24 KiB まで",
+        L10nKey::ReviewGitLabel => "Git レビュー範囲",
+        L10nKey::ReviewWorking => "作業ツリー",
+        L10nKey::ReviewLast => "最新コミット",
+        L10nKey::ReviewCommit => "コミット",
+        L10nKey::ReviewRange => "範囲",
+        L10nKey::ReviewBranch => "基準ブランチ",
+        L10nKey::ReviewFiles => "ファイル",
+        L10nKey::ReviewFilesHint => "作業ディレクトリ相対の変更パスを 1 行に 1 件",
+        L10nKey::ReviewDialogScopeLabel => "会話範囲",
+        L10nKey::ReviewDialogScopeRecent => "直近の会話",
+        L10nKey::ReviewDialogScopeFull => "会話全体（上限あり）",
         L10nKey::ReviewDialogFocusLabel => "追加の重点項目（任意）",
         L10nKey::ReviewDialogFocusPlaceholder => {
             "任意：重点的に確認したい問題や制約を入力（Enter で即起動）"
@@ -2553,7 +2595,35 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::ReviewBannerFrom => "元 {origin} ({agent})",
         L10nKey::ReviewBannerContextDoc => "コンテキスト",
         L10nKey::ReviewBannerPlanDoc => "修正案",
-        L10nKey::ReviewBannerSendBack => "親セッションへ差し戻す",
+        L10nKey::ReviewIssues => "指摘一覧",
+        L10nKey::ReviewOpen => "未対応",
+        L10nKey::ReviewSent => "修正依頼済み",
+        L10nKey::ReviewVerified => "確認済み",
+        L10nKey::ReviewReopened => "未解決",
+        L10nKey::ReviewUnknown => "未確認",
+        L10nKey::ReviewDeferred => "保留中",
+        L10nKey::ReviewDismissed => "誤検知",
+        L10nKey::ReviewDefer => "保留",
+        L10nKey::ReviewDismiss => "誤検知にする",
+        L10nKey::ReviewReopen => "再開",
+        L10nKey::ReviewStop => "待機を終了",
+        L10nKey::ReviewCollect => "結果を取得",
+        L10nKey::ReviewRecheck => "再レビュー",
+        L10nKey::ReviewSendAll => "全体を送信",
+        L10nKey::ReviewSendSelected => "選択項目を送信",
+        L10nKey::ReviewClean => "指摘はありません。",
+        L10nKey::ReviewUnstructured => {
+            "有効な番号がありません。全体を送信すると全項目の修正を依頼します。"
+        }
+        L10nKey::ReviewChecking => "再レビュー待ち",
+        L10nKey::ReviewSelectionHint => {
+            "修正する項目を選択し、親セッションの修正後に再レビューしてください。"
+        }
+        L10nKey::ReviewLatest => "最新の再レビュー結果",
+        L10nKey::ReviewInvalidResult => {
+            "番号、判定または根拠が不正です。回答を補って再取得してください。"
+        }
+        L10nKey::ReviewResultReady => "再レビュー結果を保存しました。指摘一覧をご確認ください。",
         L10nKey::ReviewDocMissing => "レビュー文書が見つかりません：{path}",
         L10nKey::ReviewParentClosed => "親セッションが閉じられているため送信できません",
         L10nKey::ReviewPlanEmpty => {

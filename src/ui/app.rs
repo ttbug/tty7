@@ -1110,12 +1110,14 @@ pub struct Tty7App {
     pub(crate) renaming: Option<Renaming>,
     pub(crate) worktree_prompt: Option<crate::ui::worktree_prompt::WorktreePrompt>,
     pub(crate) handoff_prompt: Option<crate::ui::handoff_prompt::HandoffPrompt>,
+    pub(super) relay_preview: Option<crate::ui::relay_preview::RelayPreview>,
     pub(crate) pending_handoff: Option<crate::ui::handoff_prompt::PendingHandoff>,
     pub(crate) handoff_chains: Vec<crate::core::handoff::HandoffChain>,
     pub(crate) handoff_seq: u64,
     pub(crate) context_watermarks:
         crate::ui::context_watermark::ContextWatermarkTracker<gpui::EntityId>,
     pub(crate) review_prompt: Option<crate::ui::review_prompt::ReviewPrompt>,
+    pub(super) review_issues: Option<(crate::core::machine::TabId, gpui::FocusHandle)>,
     pub(crate) review_links: Vec<crate::core::review::ReviewLink>,
     pub(crate) pending_review_plans: std::collections::HashMap<
         crate::core::machine::TabId,
@@ -1849,14 +1851,16 @@ impl Tty7App {
             renaming: None,
             worktree_prompt: None,
             handoff_prompt: None,
+            relay_preview: None,
             pending_handoff: None,
             handoff_chains,
-            handoff_seq: 0,
+            handoff_seq: uuid::Uuid::new_v4().as_u64_pair().0,
             context_watermarks: Default::default(),
             review_prompt: None,
+            review_issues: None,
             review_links,
             pending_review_plans: std::collections::HashMap::new(),
-            review_seq: 0,
+            review_seq: uuid::Uuid::new_v4().as_u64_pair().0,
             agent_wheel: None,
             agent_wheel_gen: 0,
             session_overview: None,
@@ -2076,13 +2080,20 @@ impl Tty7App {
             .filter(|c| c.nodes.iter().any(|n| live_tabs.contains(&n.tab_id)))
             .cloned()
             .collect();
-        WorkspaceStore::record_handoff_chains(cx, self.workspace, active_chains);
         let active_reviews: Vec<_> = self
             .review_links
             .iter()
-            .filter(|l| live_tabs.contains(&l.review_tab_id))
+            .filter(|l| {
+                live_tabs.contains(&l.review_tab_id)
+                    || (!l.progress.items.is_empty()
+                        && (live_tabs.contains(&l.source_tab_id)
+                            || active_chains
+                                .iter()
+                                .any(|c| c.node(l.source_tab_id).is_some())))
+            })
             .cloned()
             .collect();
+        WorkspaceStore::record_handoff_chains(cx, self.workspace, active_chains);
         WorkspaceStore::record_review_links(cx, self.workspace, active_reviews);
         crate::ui::tree_sync::sync_window(self, cx);
     }
@@ -4486,6 +4497,30 @@ impl Tty7App {
         }
         let slot = PaneSlot::Ready(view.clone());
         replace_leaf_in(&mut self.tabs, slot_id, slot.clone());
+        if !restored && let Some((agent, guide)) = pending.update(cx, |p, _| p.relay.take()) {
+            if let Some(tab_id) = self
+                .tabs
+                .iter()
+                .find(|tab| tab.pane.terminals().contains(&view))
+                .map(|tab| tab.tree_id.get())
+            {
+                if let Some(binding) = self
+                    .review_link_for_tab_mut(tab_id)
+                    .and_then(|l| l.binding.as_mut())
+                {
+                    binding.review_pane = Some(view.read(cx).pane_id);
+                    self.start_review_plan_watcher(tab_id, view.clone(), Vec::new(), window, cx);
+                } else if let Some(receipt) = self
+                    .handoff_chains
+                    .iter_mut()
+                    .find_map(|chain| chain.node_mut(tab_id))
+                    .and_then(|n| n.receipt.as_mut())
+                {
+                    receipt.pane = Some(view.read(cx).pane_id);
+                }
+            }
+            crate::ui::handoff_prompt::launch_relay(&slot, agent, guide, window, cx);
+        }
         if was_focused {
             self.focus_leaf(&slot, window, cx);
         }
@@ -10660,6 +10695,8 @@ impl Render for Tty7App {
                 .when_some(self.render_review_prompt_overlay(cx), |this, el| {
                     this.child(el)
                 })
+                .when_some(self.render_relay_preview(cx), |this, el| this.child(el))
+                .when_some(self.render_review_issues(cx), |this, el| this.child(el))
                 .when_some(self.render_agent_wheel_overlay(window, cx), |this, el| {
                     this.child(el)
                 })

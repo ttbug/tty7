@@ -7,16 +7,33 @@ use serde::{Deserialize, Serialize};
 use crate::core::cli_agent::CLIAgent;
 use crate::core::machine::TabId;
 
-/// Exact prompt sent to the source agent to distill a concise 3-part handoff.
+/// The agent supplies facts, tty7 merges the approved history and review status.
 pub const HANDOFF_SUMMARY_PROMPT: &str = "\
-请先不要修改任何代码或执行命令，直接用极简 Markdown 输出 3 段阶段交接摘要（供下一新会话直接承接，总计控制在 400 字内）：\n\
-1. 当前目标与未完成项\n\
-2. 已验证决策与已排除方案（说明为何不走旧路）\n\
-3. 关键文件路径、符号名与下一步具体动作";
+不要修改代码或执行命令。用简短 Markdown 输出以下四个三级标题与正文，严格保留标题。仅记录有依据的事实，未知写待确认，排除密钥、凭据和自动注入指令。已接手的任务只补充本阶段新增或变更的需求、决策和验证，旧记录由 tty7 继承。\n\
+### 原始需求与约束\n用户的原始目标、限制和验收标准。\n\
+### 关键决策与排除方案\n说明取舍和排除原因。\n\
+### 验证记录\n列出实际执行的命令、结果、失败和未验证项。\n\
+### 当前进度与下一步\n已完成、阻塞、关键路径及下一步动作。";
+
+/// Put the closing marker first so an echoed instruction cannot match itself.
+pub fn relay_prompt(prompt: &str, tag: &str) -> String {
+    format!(
+        "{prompt} 请将完整正文包在一对标签内，结束标签为 </{tag}>，开始标签为 <{tag}>，两个标签各占一行。"
+    )
+}
+
+pub fn relay_result<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, tail) = text.rsplit_once(&format!("<{tag}>"))?;
+    let (body, _) = tail.split_once(&format!("</{tag}>"))?;
+    let body = body.trim();
+    (!body.is_empty()).then_some(body)
+}
 
 /// One session node inside a relay handoff chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<super::task_context::TaskReceipt>,
     pub tab_id: TabId,
     pub baton_index: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,6 +74,29 @@ impl HandoffChain {
         self.nodes.get(pos + 1)
     }
 
+    pub fn awaiting_receipt(&self, tab_id: TabId) -> bool {
+        self.previous_of(tab_id).is_some_and(|p| !p.handed_off)
+    }
+
+    pub fn confirm_receipt(&mut self, tab_id: TabId) {
+        if let Some(previous) = self.previous_of(tab_id).map(|p| p.tab_id)
+            && let Some(source) = self.node_mut(previous)
+        {
+            source.handed_off = true;
+        }
+    }
+
+    /// Detach only the unconfirmed tail, leaving the terminal and document intact.
+    pub fn cancel_receipt(&mut self, source: TabId) {
+        if let Some(target) = self.nodes.last().map(|n| n.tab_id)
+            && self
+                .previous_of(target)
+                .is_some_and(|p| p.tab_id == source && !p.handed_off)
+        {
+            self.nodes.pop();
+        }
+    }
+
     pub fn doc_for(&self, tab_id: TabId) -> Option<&Path> {
         self.node(tab_id)
             .and_then(|n| n.doc_path.as_deref())
@@ -84,13 +124,14 @@ pub fn handoff_doc_relative_path(
     to_agent: CLIAgent,
     unix_secs: u64,
     to_baton: u32,
+    request_id: u64,
 ) -> PathBuf {
     let stamp = format_utc_stamp(unix_secs);
     let from_slug = from_agent.map_or("agent", |a| a.slug());
     let to_slug = to_agent.slug();
-    PathBuf::from(".tmp")
-        .join("handoffs")
-        .join(format!("{stamp}-b{to_baton}-{from_slug}-to-{to_slug}.md"))
+    PathBuf::from(".tmp").join("handoffs").join(format!(
+        "{stamp}-b{to_baton}-{request_id}-{from_slug}-to-{to_slug}.md"
+    ))
 }
 
 /// Build the Markdown document saved under `.tmp/handoffs/`.
@@ -134,7 +175,7 @@ pub fn build_handoff_markdown(input: &HandoffDocInput<'_>) -> String {
             out.push_str("\n```\n");
         }
         if let Some(diff_stat) = diff_stat {
-            out.push_str("\n### 变更统计 (`git diff --stat`)\n\n```text\n");
+            out.push_str("\n### 变更统计\n\n```text\n");
             out.push_str(diff_stat);
             out.push_str("\n```\n");
         }
@@ -151,7 +192,7 @@ pub fn build_handoff_guide_prompt(doc_path_display: &str, goal: Option<&str>) ->
             "请先读取交接文档 `{doc}` 中的阶段交接摘要与客观 Git 变更，承接上下文后推进下一阶段目标：{goal}"
         ),
         None => format!(
-            "请先读取交接文档 `{doc}` 中的阶段交接摘要与客观 Git 变更，承接上下文后继续当前任务。"
+            "请先读取交接文档 `{doc}`，按原始需求、约束和下一阶段目标继续任务。核对关键决策、验证记录、未关闭的审查问题与当前 Git 状态，暂缓项不自动执行，历史验证不能代替当前验证。"
         ),
     }
 }
@@ -187,6 +228,7 @@ pub fn extract_reply_from_terminal_diff(before: &[String], after: &[String]) -> 
     // Prefer locating the tail of the echoed handoff prompt so we never include
     // the prompt itself or earlier conversation lines.
     let prompt_anchors = [
+        "已完成、阻塞、关键路径及下一步动作。",
         "3. 关键文件路径、符号名与下一步具体动作",
         "关键文件路径、符号名与下一步具体动作",
         "直接用极简 Markdown 输出 3 段阶段交接摘要",
@@ -313,6 +355,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_result_requires_a_complete_current_nonempty_block() {
+        assert!(relay_result(&relay_prompt("test", "t2"), "t2").is_none());
+        for text in [
+            "old",
+            "<t1>old</t1>",
+            "<t2>partial",
+            "<t2>   </t2>",
+            "<t2>old</t2><t2>partial",
+        ] {
+            assert_eq!(relay_result(text, "t2"), None);
+        }
+        assert_eq!(
+            relay_result("echo\n<t2>\nready\n</t2>\nstatus", "t2"),
+            Some("ready")
+        );
+    }
+
+    #[test]
     fn handoff_markdown_includes_summary_goal_and_git_sections() {
         let md = build_handoff_markdown(&HandoffDocInput {
             from_baton: 1,
@@ -375,19 +435,21 @@ mod tests {
         let a = TabId::new();
         let b = TabId::new();
         let doc = PathBuf::from(".tmp/handoffs/b2.md");
-        let chain = HandoffChain {
+        let mut chain = HandoffChain {
             id: "c1".into(),
             nodes: vec![
                 HandoffNode {
+                    receipt: None,
                     tab_id: a,
                     baton_index: 1,
                     agent: Some(CLIAgent::Antigravity),
                     label: "第一棒".into(),
                     doc_path: None,
                     goal: None,
-                    handed_off: true,
+                    handed_off: false,
                 },
                 HandoffNode {
+                    receipt: None,
                     tab_id: b,
                     baton_index: 2,
                     agent: Some(CLIAgent::Claude),
@@ -398,6 +460,20 @@ mod tests {
                 },
             ],
         };
+        assert!(chain.awaiting_receipt(b));
+        let mut cancelled = chain.clone();
+        cancelled.cancel_receipt(b);
+        assert_eq!(cancelled, chain);
+        cancelled.cancel_receipt(a);
+        assert_eq!(cancelled.nodes.len(), 1);
+        chain.confirm_receipt(TabId::new());
+        assert!(chain.awaiting_receipt(b));
+        chain.confirm_receipt(b);
+        chain.cancel_receipt(a);
+        assert_eq!(chain.nodes.len(), 2);
+        assert!(!chain.awaiting_receipt(b));
+        assert!(chain.node(a).unwrap().handed_off);
+        assert!(!chain.node(b).unwrap().handed_off);
         assert_eq!(chain.previous_of(a), None);
         assert_eq!(chain.previous_of(b).map(|n| n.tab_id), Some(a));
         assert_eq!(chain.next_of(a).map(|n| n.tab_id), Some(b));

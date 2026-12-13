@@ -2,11 +2,22 @@
 
 ## 当前阶段
 
+审查与交接已完成第四阶段的代码和模拟终端验证，待本地真实 Agent 与 SSH 联调。
+
 侧边栏视觉与信息层级重构，完善圆弧连线、Agent 状态动效与当前会话标题。
 
 Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，真实 Agent 与 SSH 端到端验收待完成。
 
 ## 已完成
+
+- 2026-12-13 22:50 Apple Silicon DMG 本地构建（含工作区未提交的审查与交接第三／四阶段改动：17 个文件修改、`core/task_context.rs`、`ui/relay_preview.rs`、`ui/review_issues.rs` 三个新增文件）：`cargo build --release --locked --target aarch64-apple-darwin`（6m12s）与 updater（6.55s）构建通过。产物位于 `dist/local-20261213-build-2250/`，DMG SHA-256 `ecbd4e96a0f4aa8d6ed1fa28ef8898219a2c9ee55ad1d191a34689b1c51e9716`，ZIP SHA-256 `3f03a95674533dc5cd0697f4c39b36e300fc4af28c9a6d08c89aad7033b1f912`；镜像 CRC、只读挂载与 Applications 入口、版本 26.10.0、ad-hoc 严格签名、三个 thin arm64 可执行文件与 release UUID 逐一一致、ZIP 完整性均通过。未公证，仅供本机测试，真实桌面与 Agent／SSH 联调待验收。
+
+- 2026-12-13 第四阶段已打通审查和交接的任务上下文。新交接确认时核对主机、窗格和目标 Agent，记录可用的 Session ID。后续按 SHA-256 校验用户确认的 Markdown，合并需求、决策与验证记录，更新进度，排除旧 Git 快照。已验证和误报问题不再传递，暂缓项保留，历史问题仅刷新状态。审查选择不带对话时排除共享记录，继承失败时提示并强制预览。
+- 2026-12-13 审查第三阶段已通过代码与模拟终端验证。审查子会话顶部「审查问题」支持按编号勾选、发回指定问题、暂缓、标记误报和重新打开。问题状态与证据随会话保存。修复后由用户发起原窗格复审，仅复审已发回项。每轮独立匹配结果标签并另存报告，编号缺失、重复、越界或缺少证据时保留原状态。无有效编号的方案保留显式整份发回入口。界面已同步中英日俄文案。
+
+- 2026-12-13 审查与交接第二阶段已通过代码级验证。自定义审查可独立选择对话范围（近期、整个会话、无会话记录）和 Git 范围（工作区、最近提交、指定提交、提交区间、对比基准分支、指定文件）。历史范围使用解析后的提交 ID，基准分支取共同祖先，指定路径按字面匹配。自定义审查与交接支持预览和编辑 Markdown，提示记录来源、Git 可用性、审查差异截断及仅列路径的未跟踪文件。确认后写入，写入失败保留草稿。直接点审查 Agent 保留一键启动。
+
+- 2026-12-13 审查与交接第一阶段可靠性改动已通过代码级验证。两条流程按本轮标签提取完整正文，写入上下文或交接文档失败时停止启动。审查保留首份完整方案，回传核对主机、窗格、Agent、目录及可用的 Session ID，执行中或等待审批时阻止发送。旧记录可打开已有报告，缺少绑定时需要重新发起审查才能回传。交接增加待确认状态，目标会话手动确认后原会话才显示已交棒。可复制引导指令、取消未确认的交接，取消保留终端和文档。已同步中英日俄文案。
 
 - 2026-12-09 Apple Silicon DMG 本地构建：包含未提交的 Kimi Code 转盘、审查与交接入口改动，release 与 updater 的 locked／offline 构建通过。产物位于 `dist/local-20261209-kimi-unique/`，DMG SHA-256 为 `43c6cf9946218a732f9f7d109184a00697c55c52491cfc426bb3237cfd422cd4`；镜像 CRC、只读挂载、Applications 入口、版本 26.10.0、严格签名、三个 arm64 可执行文件及 updater ZIP 完整性检查通过。采用 ad-hoc 签名，未公证，尚未验证应用启动。
 
@@ -136,6 +147,10 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 
 ## 进行中
 
+- 第四阶段待真实 Agent 与 SSH 验收，重点检查远程窗格就绪、切换会话、重启后连续交接和手动确认。需求来自 Agent 摘要及用户编辑，不保证逐字还原。旧记录缺少接手凭据时仍可手动确认，无法自动继承原文。
+- 第三阶段待真实 Agent 与 SSH 联调，重点验收多轮复审、不同 Agent 的格式遵循、会话切换与重启后手动读取结果。复审结论取自 Agent，未独立执行其报告中的验证命令。
+- 第二阶段待真实 Agent 和 SSH 联调，重点检查远端 Git 范围、长文档预览、编辑后实际接收内容和小窗口操作。预览为采集时快照，未检测确认前的工作区变化。
+- 审查与交接待真实 Agent 本地及 SSH 端到端验收，重点检查多窗格回传、审批中拦截、标签被终端换行或省略、远程连接延迟、文档写入失败重试和接手确认。未提供 Session ID 时，无法可靠区分同一窗格内同一 Agent 的对话切换。
 - OSC 7501 的真实 Claude Code、Codex 本地与 SSH 端到端验收待完成；已覆盖模拟 PTY 读取线程中的分片能力探测与 DA1 回复顺序、Hook 混合流、同类 Agent 重启、远程命令边界、子记录及 daemon handoff。尚未重新打包、替换已安装应用或完成 Linux／Windows 运行验证。
 - 侧栏审查修复的深色／浅色 × 不透明／macOS 透明毛玻璃四组桌面验收待完成。已使用 `/tmp/tty7-sidebar-review-88137a55/` 独立配置构建并启动本次代码，取得深色不透明初始截图；后续桌面控制返回 `noWindowsAvailable`，无法完成主题切换、悬停及空分组验收，未据此认定视觉通过。未替换已安装应用或重新生成 DMG。
 - 审批状态恢复的真实桌面与 SSH 联调待确认，未重新打包或替换已安装应用。Codex 观察器需要可连接的本地 App Server 与 `app-server proxy`；旧版本、不兼容连接、超过观察时限或过快审批导致未捕获等待时，保留原 Hook 更新路径。Claude 尚无通用审批完成 Hook，本轮仅补齐失败路径，成功工具执行期间仍可能显示等待。
@@ -155,6 +170,14 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 - 无。此前在 HEAD `0fb1808e` 隔离副本复现的两项 core 测试失败已修复，当前全量测试通过；真实 Agent 与 SSH 验收仍列于「进行中」。
 
 ## 最近验证
+
+- 2026-12-13 第四阶段补充回归。复现并修复历史问题刷新状态时丢失首个分隔符前手写备注的问题，覆盖用户移除状态和分隔符的情况。核心相关测试串行通过 34 项，桌面端相关测试通过 170 项，`cargo fmt --check`、`cargo check -p tty7 --locked --offline` 和 `git diff --check` 通过。
+- 2026-12-13 第四阶段通过 `cargo fmt --check` 和 `cargo check -p tty7 --locked --offline`。核心相关测试串行通过 33 项，桌面端相关测试通过 170 项。覆盖连续三棒交接、文档篡改、会话持久化、目标 Agent 不匹配拦截、审查范围隔离和问题状态筛选。
+- 2026-12-13 第三阶段通过 `cargo fmt --check`、`cargo check -p tty7 --locked --offline` 和 `git diff --check`。核心审查与交接相关测试 32 项通过，首次并行运行时 daemon 临时文件测试 `the_staged_file_has_no_name_to_read_it_by` 失败一次，串行及并行复跑均通过，原因未确认。桌面端相关测试 169 项通过，含 GPUI 双模拟终端选择性回传、复审、保留暂缓状态及原始报告。
+
+- 2026-12-13 第二阶段通过 `cargo fmt --check`、`cargo check -p tty7 --locked --offline` 和 `git diff --check`。核心审查与交接相关测试 31 项通过，含临时 Git 仓库用例。桌面端相关测试 168 项通过，含 GPUI 独立切换对话和 Git 范围、取消预览、确认编辑稿及写入失败保留内容。保留已有未使用函数及依赖未来兼容性警告。
+
+- 2026-12-13 `cargo fmt --check`、`cargo check -p tty7 --locked --offline`、`git diff --check` 通过。`cargo test -p tty7-core --locked --offline --lib -- handoff review` 通过 30 项。桌面端审查、交接、国际化、远程待连接窗格和侧栏相关测试通过 105 项，含 GPUI 点击确认接手前后状态断言。保留既有未使用函数、链接器 unwind 和依赖未来兼容性警告。
 
 - 2026-12-05 core 既有失败修复：新增 `claude_context_window_does_not_take_1m_from_another_model` 回归先复现 Haiku 被另一模型的 `[1m]` 配置推断为 1000000 窗口，再修复；与原上下文测试、deadline 测试共 3 项专项通过。沙箱外 `cargo test -p tty7-core --offline --quiet` 为 1883 passed／0 failed／4 ignored／0 filtered，未跳过两项原失败；以 `ANTHROPIC_MODEL=claude-opus-4-6[1m]` 与 `CLAUDE_CODE_EFFORT_LEVEL=high` 启动单独测试进程，固定来源的原上下文测试仍通过。`cargo check -p tty7 -p tty7-server -p tty7-cli --tests --offline`、`cargo fmt --check`、`git diff --check` 通过；保留既有依赖未来兼容性提示。
 - 2026-12-05 OSC 7501：新增协议测试 5 项、pane／handoff 专项测试 13 项；沙箱外 `cargo test -p tty7-core --offline --quiet -- --skip core::agent_hooks::tests::claude_context_usage_extracts_tokens_and_resolves_window --skip daemon::control::tests::deadlines_match_the_contract_table` 为 1880 passed／0 failed／4 ignored／2 filtered。此前不跳过的全量测试为 1879 passed／2 failed／4 ignored（尚未添加最后一项远程切换回归），两项失败在 `/tmp/tty7-osc7501-baseline.9woZdl/` 未修改 HEAD 副本以精确测试名复现，断言值一致。`cargo check -p tty7 -p tty7-server -p tty7-cli --tests --offline`、`cargo fmt --check` 与 `git diff --check` 通过；保留既有依赖未来兼容性提示。真实 Agent／桌面／SSH 运行验收仍待完成。

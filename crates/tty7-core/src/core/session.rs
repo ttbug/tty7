@@ -1243,6 +1243,7 @@ mod tests {
             id: "chain-1".into(),
             nodes: vec![
                 HandoffNode {
+                    receipt: None,
                     tab_id: a,
                     baton_index: 1,
                     agent: Some(CLIAgent::Antigravity),
@@ -1252,6 +1253,11 @@ mod tests {
                     handed_off: true,
                 },
                 HandoffNode {
+                    receipt: Some(crate::core::task_context::TaskReceipt::new(
+                        1,
+                        Some(2),
+                        "approved",
+                    )),
                     tab_id: b,
                     baton_index: 2,
                     agent: Some(CLIAgent::Claude),
@@ -1270,6 +1276,14 @@ mod tests {
         .save();
         let loaded = WindowViews::load().expect("saved views should load back");
         assert_eq!(loaded.get(id).unwrap().handoff_chains.len(), 1);
+        assert_eq!(
+            loaded.get(id).unwrap().handoff_chains[0].nodes[1].receipt,
+            Some(crate::core::task_context::TaskReceipt::new(
+                1,
+                Some(2),
+                "approved"
+            ))
+        );
         assert_eq!(
             loaded.get(id).unwrap().handoff_chains[0].nodes[1].baton_index,
             2
@@ -1291,8 +1305,19 @@ mod tests {
         let child = TabId::new();
         entry.review_links.push(ReviewLink {
             id: "rev-1".into(),
+            progress: crate::core::review::ReviewProgress::from_report(
+                "R1 | P1 | issue",
+                Some("reviewer".into()),
+            ),
             source_tab_id: parent,
             review_tab_id: child,
+            binding: Some(crate::core::review::ReviewBinding {
+                host_id: 1,
+                source_pane: 2,
+                source_session: Some("source".into()),
+                source_cwd: Some("/project".into()),
+                review_pane: Some(3),
+            }),
             source_agent: Some(CLIAgent::Antigravity),
             reviewer_agent: CLIAgent::Claude,
             source_label: "交接文档".into(),
@@ -1310,6 +1335,18 @@ mod tests {
         .save();
         let loaded = WindowViews::load().expect("saved views should load back");
         assert_eq!(loaded.get(id).unwrap().review_links.len(), 1);
+        assert_eq!(
+            loaded.get(id).unwrap().review_links[0].progress.items[0].title,
+            "issue"
+        );
+        assert_eq!(
+            loaded.get(id).unwrap().review_links[0]
+                .binding
+                .as_ref()
+                .unwrap()
+                .review_pane,
+            Some(3)
+        );
         assert_eq!(
             loaded.get(id).unwrap().review_links[0].reviewer_agent,
             CLIAgent::Claude

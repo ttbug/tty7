@@ -2438,15 +2438,22 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::HandoffDialogTitle => "Hand Off to New Session",
         L10nKey::HandoffDialogSource => "From “{origin}”",
         L10nKey::HandoffDialogInfo => {
-            "Sends a 3-part handoff summary prompt to the source session, saves the summary and Git changes to .tmp/handoffs/, and delivers a 1-line read guide to the new session."
+            "Ask the source session for a summary. Edit the summary and Git details before saving to .tmp/handoffs/ and starting a new session."
         }
+        L10nKey::RelayNoGit => "Git data unavailable",
         L10nKey::HandoffDialogTargetAgent => "Target Agent (defaults to current, or switch agent)",
         L10nKey::HandoffDialogGoalLabel => "Next-stage goal (optional)",
         L10nKey::HandoffDialogGoalPlaceholder => {
             "e.g. Start implementation, or add regression tests"
         }
         L10nKey::HandoffDialogConfirm => "Hand Off to New Session",
-        L10nKey::HandoffPendingNotice => "Generating 3-part handoff summary in source session…",
+        L10nKey::HandoffPendingNotice => {
+            "Collecting requirements, decisions, verification and next steps…"
+        }
+        L10nKey::RelayTaskIncluded => "Shared task context included",
+        L10nKey::RelayTaskUnavailable => {
+            "Previous handoff could not be verified. Check the preview for missing context."
+        }
         L10nKey::HandoffFinishNow => "Hand Off Now",
         L10nKey::HandoffBadgeReceived => "Baton #{n}",
         L10nKey::HandoffBadgePassed => "Handed Off",
@@ -2455,6 +2462,26 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::HandoffBannerPrev => "Previous",
         L10nKey::HandoffTimelineTitle => "Relay Timeline",
         L10nKey::HandoffTimelineItem => "Baton #{n} · {label}",
+        L10nKey::RelayUnavailable => {
+            "Document not saved. Check the directory and connection, then retry."
+        }
+        L10nKey::RelayBusy => "Agent busy or awaiting approval. Retry later.",
+        L10nKey::RelayChanged => "Cannot verify the original pane or session. Start again.",
+        L10nKey::HandoffIncomplete => {
+            "No complete summary for this turn. Retry later or cancel and start again."
+        }
+        L10nKey::HandoffAwaitingReceipt => "Awaiting receipt",
+        L10nKey::HandoffConfirmReceipt => "Confirm receipt",
+        L10nKey::HandoffTargetUnavailable => {
+            "Cannot verify the receiving pane. Check that the expected agent is running there."
+        }
+        L10nKey::RelayGuideFailed => {
+            "Delivery incomplete. Check the target session and copy the instructions."
+        }
+        L10nKey::RelayCopyGuide => "Copy instructions",
+        L10nKey::HandoffInProgress => {
+            "Finish or cancel the current handoff and continue from the latest session."
+        }
         L10nKey::HandoffDocMissing => "Handoff document not found: {path}",
         L10nKey::HandoffTabClosed => "Previous baton session is closed",
         L10nKey::HandoffPrefixContinue => "Continue · {label}",
@@ -2468,9 +2495,30 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ReviewDialogTitle => "Start Independent Review",
         L10nKey::ReviewDialogSource => "From “{origin}”",
         L10nKey::ReviewDialogTargetAgent => "Target Reviewer Agent",
-        L10nKey::ReviewDialogScopeLabel => "Context Scope (prevents context bloat)",
-        L10nKey::ReviewDialogScopeRecent => "Recent changes & prompts (Recommended)",
-        L10nKey::ReviewDialogScopeFull => "Full session",
+        L10nKey::RelayPreviewTitle => "Preview and edit context",
+        L10nKey::RelayPreviewButton => "Preview context",
+        L10nKey::RelayPreviewBusy => "Finish the open preview first",
+        L10nKey::RelayPreviewEmpty => "The document cannot be empty",
+        L10nKey::RelayTerminal => "Terminal tail, possibly incomplete",
+        L10nKey::RelayTranscript => "Transcript excerpt",
+        L10nKey::RelayNoContext => "No transcript",
+        L10nKey::RelayStatOnly => "Git status and stats only",
+        L10nKey::RelayUntracked => "untracked files listed by path only",
+        L10nKey::ReviewInvalidGit => {
+            "Cannot read this scope. Check the repository, refs or changed paths."
+        }
+        L10nKey::ReviewDiffCut => "Diff truncated to 24 KiB",
+        L10nKey::ReviewGitLabel => "Git scope",
+        L10nKey::ReviewWorking => "Working tree",
+        L10nKey::ReviewLast => "Last commit",
+        L10nKey::ReviewCommit => "Commit",
+        L10nKey::ReviewRange => "Range",
+        L10nKey::ReviewBranch => "Base branch",
+        L10nKey::ReviewFiles => "Files",
+        L10nKey::ReviewFilesHint => "Changed paths relative to the current directory, one per line",
+        L10nKey::ReviewDialogScopeLabel => "Conversation",
+        L10nKey::ReviewDialogScopeRecent => "Recent turns",
+        L10nKey::ReviewDialogScopeFull => "Full session (limited)",
         L10nKey::ReviewDialogFocusLabel => "Additional focus (optional)",
         L10nKey::ReviewDialogFocusPlaceholder => {
             "Optional: specify risks or constraints to watch closely (Enter to launch)"
@@ -2482,7 +2530,35 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::ReviewBannerFrom => "From {origin} ({agent})",
         L10nKey::ReviewBannerContextDoc => "Review Context",
         L10nKey::ReviewBannerPlanDoc => "Review Plan",
-        L10nKey::ReviewBannerSendBack => "Send Back to Parent",
+        L10nKey::ReviewIssues => "Findings",
+        L10nKey::ReviewOpen => "Open",
+        L10nKey::ReviewSent => "Sent for repair",
+        L10nKey::ReviewVerified => "Verified",
+        L10nKey::ReviewReopened => "Failed recheck",
+        L10nKey::ReviewUnknown => "Unverified",
+        L10nKey::ReviewDeferred => "Deferred",
+        L10nKey::ReviewDismissed => "False positive",
+        L10nKey::ReviewDefer => "Defer",
+        L10nKey::ReviewDismiss => "Dismiss",
+        L10nKey::ReviewReopen => "Reopen",
+        L10nKey::ReviewStop => "Stop waiting",
+        L10nKey::ReviewCollect => "Read result",
+        L10nKey::ReviewRecheck => "Recheck sent",
+        L10nKey::ReviewSendAll => "Send entire plan",
+        L10nKey::ReviewSendSelected => "Send selected",
+        L10nKey::ReviewClean => "No findings reported.",
+        L10nKey::ReviewUnstructured => {
+            "No valid IDs detected. Check the plan first. Sending it requests fixes for every issue."
+        }
+        L10nKey::ReviewChecking => "Awaiting recheck",
+        L10nKey::ReviewSelectionHint => {
+            "Select findings to fix. Recheck sent items once the parent session finishes repairs."
+        }
+        L10nKey::ReviewLatest => "Latest recheck report",
+        L10nKey::ReviewInvalidResult => {
+            "Missing or invalid IDs, verdicts or evidence. Complete the reply and read it again."
+        }
+        L10nKey::ReviewResultReady => "Recheck saved. See Findings.",
         L10nKey::ReviewDocMissing => "Review document not found: {path}",
         L10nKey::ReviewParentClosed => "Parent session is closed; cannot send back",
         L10nKey::ReviewPlanEmpty => {

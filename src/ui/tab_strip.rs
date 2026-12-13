@@ -2275,6 +2275,7 @@ impl Tty7App {
                                         agent,
                                         crate::core::review::ReviewScope::Recent,
                                         None,
+                                        None,
                                         window,
                                         cx,
                                     )

@@ -13,9 +13,10 @@ use crate::core::config::Config;
 use crate::core::handoff::{
     HANDOFF_SUMMARY_PROMPT, HandoffChain, HandoffDocInput, HandoffNode, build_handoff_guide_prompt,
     build_handoff_markdown, compact_label, extract_reply_from_terminal_diff,
-    handoff_doc_relative_path,
+    handoff_doc_relative_path, relay_prompt, relay_result,
 };
 use crate::core::machine::TabId;
+use crate::core::task_context::{TaskReceipt, TaskSource};
 use crate::core::worktree::setup;
 use crate::terminal::view::TerminalView;
 use crate::ui::app::{Tab, Tty7App, new_terminal};
@@ -51,9 +52,74 @@ pub(crate) struct PendingHandoff {
     pub(crate) target_agent: CLIAgent,
     pub(crate) origin_label: String,
     pub(crate) goal: Option<String>,
+    tag: String,
     pub(crate) baseline_turns: u64,
     pub(crate) before_lines: Vec<String>,
     pub(crate) completing: bool,
+}
+
+pub(super) fn relay_busy(status: Option<AgentStatus>) -> bool {
+    matches!(status, Some(AgentStatus::Working | AgentStatus::Waiting))
+}
+
+pub(super) fn launch_relay(
+    slot: &PaneSlot,
+    agent: CLIAgent,
+    guide: String,
+    window: &mut Window,
+    cx: &mut Context<Tty7App>,
+) {
+    let PaneSlot::Ready(view) = slot else {
+        if let PaneSlot::Connecting(pending) = slot {
+            pending.update(cx, |p, _| p.relay = Some((agent, guide)));
+        }
+        return;
+    };
+    let overrides = &cx.global::<Config>().agent_launch;
+    if agent.prompt_args(&guide).is_some() {
+        crate::ui::agent_launch::run_when_ready(
+            slot,
+            setup::agent_line(agent, &guide, overrides),
+            cx,
+        );
+        return;
+    }
+    crate::ui::agent_launch::run_when_ready(slot, agent.launch_command(overrides), cx);
+    let view = view.downgrade();
+    cx.spawn_in(window, async move |this, cx| {
+        let deadline = std::time::Instant::now() + HANDOFF_GUIDE_WAIT;
+        loop {
+            let Ok(ready) = view.read_with(cx, |v, _| v.agent() == Some(agent)) else {
+                return;
+            };
+            if ready {
+                cx.background_executor().timer(HANDOFF_GUIDE_SETTLE).await;
+                if view
+                    .read_with(cx, |v, _| {
+                        if v.agent() != Some(agent)
+                            || relay_busy(v.agent_session().map(|s| s.status))
+                        {
+                            return false;
+                        }
+                        v.send_agent_prompt(&guide);
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            cx.background_executor().timer(HANDOFF_POLL_INTERVAL).await;
+        }
+        let _ = this.update_in(cx, |_, window, cx| {
+            window.push_notification(t(L10nKey::RelayGuideFailed), cx);
+        });
+    })
+    .detach();
 }
 
 fn unix_secs_now() -> u64 {
@@ -113,6 +179,82 @@ impl Tty7App {
             .and_then(|chain| chain.node(tab_id))
     }
 
+    pub(super) fn confirm_handoff(&mut self, id: TabId, cx: &mut Context<Self>) -> bool {
+        let Some(chain) = self
+            .handoff_chains
+            .iter_mut()
+            .find(|c| c.awaiting_receipt(id))
+        else {
+            return false;
+        };
+        let Some(node) = chain.node_mut(id) else {
+            return false;
+        };
+        // Older chains have no receipt and retain their manual confirmation flow.
+        if let Some(receipt) = &mut node.receipt {
+            let target = self
+                .tabs
+                .iter()
+                .find(|t| t.tree_id.get() == id)
+                .and_then(|t| {
+                    t.pane.terminals().into_iter().find_map(|v| {
+                        let view = v.read(cx);
+                        let session = view.agent_session().and_then(|s| s.session_id);
+                        (node.agent.is_some()
+                            && node.agent == view.agent()
+                            && receipt.matches(view.host_id().0, view.pane_id, session.as_deref()))
+                        .then_some(session)
+                    })
+                });
+            let Some(session) = target else { return false };
+            receipt.session = session;
+        }
+        chain.confirm_receipt(id);
+        self.save_session(cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn task_source(&self, id: TabId, view: &TerminalView) -> TaskSource {
+        let mut source = TaskSource::default();
+        let chain = self.handoff_chain_for_tab(id);
+        let session = view.agent_session().and_then(|s| s.session_id);
+        if let Some(chain) = chain
+            && let Some(node) = chain.node(id)
+            && node.baton_index > 1
+        {
+            if !chain.awaiting_receipt(id)
+                && node.agent == view.agent()
+                && let (Some(path), Some(receipt)) = (&node.doc_path, &node.receipt)
+                && receipt.matches(view.host_id().0, view.pane_id, session.as_deref())
+            {
+                source.previous = Some((path.clone(), receipt.clone()));
+            } else {
+                source.unavailable = true;
+            }
+        }
+        for link in &self.review_links {
+            if link.source_tab_id == id
+                && link.source_agent == view.agent()
+                && link.binding.as_ref().is_some_and(|b| {
+                    b.matches_source(
+                        view.host_id().0,
+                        view.pane_id,
+                        view.host_cwd().as_deref(),
+                        session.as_deref(),
+                    )
+                })
+            {
+                source.include_review(link, true);
+            } else if source.previous.is_some()
+                && chain.is_some_and(|c| c.node(link.source_tab_id).is_some())
+            {
+                source.include_review(link, false);
+            }
+        }
+        source
+    }
+
     pub(crate) fn open_handoff_prompt(
         &mut self,
         index: usize,
@@ -124,6 +266,22 @@ impl Tty7App {
             return;
         };
         let source_tab_id = tab.tree_id.get();
+        if self.pending_handoff.as_ref().is_some_and(|p| {
+            !self
+                .tabs
+                .iter()
+                .any(|tab| tab.tree_id.get() == p.source_tab_id)
+        }) {
+            self.pending_handoff = None;
+        }
+        if self.pending_handoff.is_some()
+            || self.handoff_chain_for_tab(source_tab_id).is_some_and(|c| {
+                c.awaiting_receipt(source_tab_id) || c.next_of(source_tab_id).is_some()
+            })
+        {
+            window.push_notification(t(L10nKey::HandoffInProgress), cx);
+            return;
+        }
         let source_agent = source.read(cx).agent();
         let origin_label = self
             .full_tab_label(tab, Some(window), cx)
@@ -173,9 +331,25 @@ impl Tty7App {
     }
 
     pub(crate) fn submit_handoff_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.handoff_prompt.take() else {
+        let Some(prompt) = self.handoff_prompt.as_ref() else {
             return;
         };
+        let view = prompt.source_pane.read(cx);
+        if prompt.source_agent.is_none()
+            || view.agent() != prompt.source_agent
+            || !self.tabs.iter().any(|tab| {
+                tab.tree_id.get() == prompt.source_tab_id
+                    && tab.pane.terminals().contains(&prompt.source_pane)
+            })
+        {
+            window.push_notification(t(L10nKey::RelayChanged), cx);
+            return;
+        }
+        if relay_busy(view.agent_session().map(|s| s.status)) {
+            window.push_notification(t(L10nKey::RelayBusy), cx);
+            return;
+        }
+        let prompt = self.handoff_prompt.take().unwrap();
         let target_agent = prompt.agents[prompt.selected];
         let goal = prompt.goal.read(cx).value().trim().to_string();
         let goal = (!goal.is_empty()).then_some(goal);
@@ -187,13 +361,16 @@ impl Tty7App {
                 session.as_ref().and_then(|s| s.session_id.clone()),
                 session.as_ref().map_or(0, |s| s.turns),
                 session.as_ref().is_some_and(|s| s.rich),
-                view.snapshot_tail_lines(300),
+                view.snapshot_tail_lines(500),
             )
         };
 
         self.handoff_seq = self.handoff_seq.wrapping_add(1);
         let id = self.handoff_seq;
+        let tag = format!("handoff_{}_{}", unix_secs_now(), id);
+        let instruction = relay_prompt(HANDOFF_SUMMARY_PROMPT, &tag);
         self.pending_handoff = Some(PendingHandoff {
+            tag,
             id,
             source_tab_id: prompt.source_tab_id,
             source_pane: prompt.source_pane.clone(),
@@ -207,10 +384,7 @@ impl Tty7App {
             completing: false,
         });
 
-        prompt
-            .source_pane
-            .read(cx)
-            .send_agent_prompt(HANDOFF_SUMMARY_PROMPT);
+        prompt.source_pane.read(cx).send_agent_prompt(&instruction);
         self.focus_active(window, cx);
         cx.notify();
 
@@ -245,15 +419,17 @@ impl Tty7App {
                     if hook_done {
                         return Some(Ok(true));
                     }
-                    if !has_rich_hooks {
-                        let now_lines = view.snapshot_tail_lines(300);
+                    if !has_rich_hooks && !relay_busy(session.as_ref().map(|s| s.status)) {
+                        let now_lines = view.snapshot_tail_lines(500);
                         if now_lines != last_lines {
                             last_lines = now_lines;
                             saw_output = true;
                             quiet_ticks = 0;
                         } else if saw_output {
                             quiet_ticks += 1;
-                            if quiet_ticks >= HANDOFF_QUIET_TICKS {
+                            if quiet_ticks == HANDOFF_QUIET_TICKS
+                                && relay_result(&last_lines.join("\n"), &pending.tag).is_some()
+                            {
                                 return Some(Ok(true));
                             }
                         }
@@ -301,7 +477,25 @@ impl Tty7App {
         if pending.completing {
             return;
         }
-        pending.completing = true;
+        let view = pending.source_pane.read(cx);
+        let session = view.agent_session();
+        if view.agent() != pending.source_agent
+            || pending
+                .source_session_id
+                .as_ref()
+                .is_some_and(|id| session.as_ref().and_then(|s| s.session_id.as_ref()) != Some(id))
+            || !self.tabs.iter().any(|tab| {
+                tab.tree_id.get() == pending.source_tab_id
+                    && tab.pane.terminals().contains(&pending.source_pane)
+            })
+        {
+            window.push_notification(t(L10nKey::RelayChanged), cx);
+            return;
+        }
+        if relay_busy(session.map(|s| s.status)) {
+            window.push_notification(t(L10nKey::RelayBusy), cx);
+            return;
+        }
         let pending_id = pending.id;
         let source_tab_id = pending.source_tab_id;
         let source_pane = pending.source_pane.clone();
@@ -337,42 +531,41 @@ impl Tty7App {
                 },
             );
         }
-        if summary.is_none() {
-            summary = extract_reply_from_terminal_diff(&before_lines, &after_lines);
-        }
-        let summary_markdown = summary.unwrap_or_default();
+        let native = summary
+            .as_deref()
+            .and_then(|s| relay_result(s, &pending.tag));
+        let source_key = if native.is_some() {
+            L10nKey::RelayTranscript
+        } else {
+            L10nKey::RelayTerminal
+        };
+        let Some(summary_markdown) = native.map(str::to_owned).or_else(|| {
+            extract_reply_from_terminal_diff(&before_lines, &after_lines)
+                .and_then(|s| relay_result(&s, &pending.tag).map(str::to_owned))
+        }) else {
+            window.push_notification(t(L10nKey::HandoffIncomplete), cx);
+            return;
+        };
+        let Some(host) = host else {
+            window.push_notification(t(L10nKey::RelayUnavailable), cx);
+            return;
+        };
+        pending.completing = true;
 
+        let task = self.task_source(source_tab_id, source_pane.read(cx));
         let from_baton = self
             .handoff_node_for_tab(source_tab_id)
             .map_or(1, |n| n.baton_index);
         let to_baton = from_baton + 1;
         let now_secs = unix_secs_now();
         let rel_doc_path =
-            handoff_doc_relative_path(source_agent, target_agent, now_secs, to_baton);
+            handoff_doc_relative_path(source_agent, target_agent, now_secs, to_baton, pending_id);
         let base_dir = host_cwd
             .clone()
             .or_else(|| spawn_cwd.clone())
             .unwrap_or_else(|| PathBuf::from("."));
         let full_doc_path = base_dir.join(&rel_doc_path);
         let rel_display = rel_doc_path.to_string_lossy().into_owned();
-
-        let Some(host) = host else {
-            self.finish_handoff_launch(
-                pending_id,
-                source_tab_id,
-                source_agent,
-                target_agent,
-                origin_label,
-                goal,
-                spawn_cwd,
-                shell,
-                full_doc_path,
-                rel_display,
-                window,
-                cx,
-            );
-            return;
-        };
 
         let doc_path_for_task = full_doc_path.clone();
         let origin_for_task = origin_label.clone();
@@ -381,7 +574,7 @@ impl Tty7App {
         cx.notify();
 
         HostOps::run_in(
-            host,
+            host.clone(),
             window,
             cx,
             move |h| {
@@ -390,15 +583,26 @@ impl Tty7App {
                         .ok()
                         .filter(|o| o.success())
                         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                        .filter(|s| !s.trim().is_empty())
                 };
                 let (git_status, git_diff_stat) = match cwd_for_task.as_deref() {
                     Some(cwd) => (
-                        run_git(cwd, &["status", "--short"]),
-                        run_git(cwd, &["diff", "--stat"]),
+                        run_git(cwd, &["status", "--short", "--untracked-files=all"]),
+                        run_git(
+                            cwd,
+                            &[
+                                "diff",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                "--stat",
+                                "HEAD",
+                                "--",
+                            ],
+                        )
+                        .or_else(|| run_git(cwd, &["diff", "--cached", "--stat", "--"])),
                     ),
                     None => (None, None),
                 };
+                let (shared, unavailable) = task.render(h, Some(&summary_markdown));
                 let markdown = build_handoff_markdown(&HandoffDocInput {
                     from_baton,
                     to_baton,
@@ -407,40 +611,81 @@ impl Tty7App {
                     origin_label: &origin_for_task,
                     cwd: cwd_for_task.as_deref(),
                     goal: goal_for_task.as_deref(),
-                    summary_markdown: &summary_markdown,
+                    summary_markdown: &shared,
                     git_status: git_status.as_deref(),
                     git_diff_stat: git_diff_stat.as_deref(),
                     unix_secs: now_secs,
                 });
-                if let Some(parent) = doc_path_for_task.parent() {
-                    h.create_dir(parent, true).map_err(|e| e.to_string())?;
-                }
-                h.write_file(&doc_path_for_task, markdown.as_bytes())
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>(doc_path_for_task)
+                let count = git_status
+                    .as_deref()
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| line.starts_with("?? "))
+                    .count();
+                (
+                    markdown,
+                    count,
+                    git_status.is_some() && git_diff_stat.is_some(),
+                    unavailable,
+                )
             },
-            move |app, result, window, cx| {
-                if let Err(err) = result {
-                    log::warn!("handoff doc write failed: {err}");
-                    window.push_notification(
-                        t_fmt(L10nKey::HandoffDocMissing, &[("path", &err)]),
-                        cx,
-                    );
+            move |app, (markdown, count, git_available, unavailable), window, cx| {
+                if !app
+                    .pending_handoff
+                    .as_ref()
+                    .is_some_and(|p| p.id == pending_id)
+                {
+                    return;
                 }
-                app.finish_handoff_launch(
-                    pending_id,
-                    source_tab_id,
-                    source_agent,
-                    target_agent,
-                    origin_label,
-                    goal,
-                    spawn_cwd,
-                    shell,
-                    full_doc_path,
-                    rel_display,
-                    window,
-                    cx,
+                let mut summary = format!(
+                    "{} · {} · {}",
+                    target_agent.display_name(),
+                    t(source_key),
+                    t(if git_available {
+                        L10nKey::RelayStatOnly
+                    } else {
+                        L10nKey::RelayNoGit
+                    })
                 );
+                if unavailable {
+                    summary.push_str(&format!(" · {}", t(L10nKey::RelayTaskUnavailable)));
+                }
+                if count > 0 {
+                    summary.push_str(&format!(" · {count} {}", t(L10nKey::RelayUntracked)));
+                }
+                let input = crate::ui::relay_preview::preview_input(markdown, window, cx);
+                let approved = input.clone();
+                let host_id = host.id().0;
+                let launch = Box::new(
+                    move |app: &mut Tty7App, window: &mut Window, cx: &mut Context<Tty7App>| {
+                        let receipt = TaskReceipt::new(host_id, None, &approved.read(cx).value());
+                        app.finish_handoff_launch(
+                            pending_id,
+                            receipt,
+                            source_tab_id,
+                            source_agent,
+                            target_agent,
+                            origin_label,
+                            goal,
+                            spawn_cwd,
+                            shell,
+                            full_doc_path,
+                            rel_display,
+                            window,
+                            cx,
+                        );
+                    },
+                );
+                let draft = crate::ui::relay_preview::RelayPreview {
+                    host,
+                    path: doc_path_for_task,
+                    summary,
+                    launch,
+                    handoff: Some(pending_id),
+                    input,
+                };
+
+                app.show_relay_preview(draft, window, cx);
             },
         );
     }
@@ -449,6 +694,7 @@ impl Tty7App {
     fn finish_handoff_launch(
         &mut self,
         pending_id: u64,
+        mut receipt: TaskReceipt,
         source_tab_id: TabId,
         source_agent: Option<CLIAgent>,
         target_agent: CLIAgent,
@@ -461,12 +707,12 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
+        if !self
             .pending_handoff
             .as_ref()
             .is_some_and(|p| p.id == pending_id)
         {
-            self.pending_handoff = None;
+            return;
         }
 
         let Some(source_index) = self
@@ -474,6 +720,7 @@ impl Tty7App {
             .iter()
             .position(|t| t.tree_id.get() == source_tab_id)
         else {
+            self.pending_handoff = None;
             cx.notify();
             return;
         };
@@ -506,38 +753,10 @@ impl Tty7App {
             }
         };
 
-        let guide = build_handoff_guide_prompt(&rel_doc_display, goal.as_deref());
-        let overrides = &cx.global::<Config>().agent_launch;
-        if target_agent.prompt_args(&guide).is_some() {
-            let cmd = setup::agent_line(target_agent, &guide, overrides);
-            crate::ui::agent_launch::run_when_ready(&new_slot, cmd, cx);
-        } else {
-            let cmd = target_agent.launch_command(overrides);
-            crate::ui::agent_launch::run_when_ready(&new_slot, cmd, cx);
-            if let PaneSlot::Ready(view) = &new_slot {
-                let view = view.downgrade();
-                let guide = guide.clone();
-                cx.spawn(async move |_, cx| {
-                    let deadline = std::time::Instant::now() + HANDOFF_GUIDE_WAIT;
-                    loop {
-                        let ready = view
-                            .read_with(cx, |v, _| v.agent() == Some(target_agent))
-                            .unwrap_or(false);
-                        if ready {
-                            cx.background_executor().timer(HANDOFF_GUIDE_SETTLE).await;
-                            let _ = view.read_with(cx, |v, _| v.send_agent_prompt(&guide));
-                            break;
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            break;
-                        }
-                        cx.background_executor().timer(HANDOFF_POLL_INTERVAL).await;
-                    }
-                })
-                .detach();
-            }
-        }
-
+        receipt.pane = new_slot.terminal().map(|v| v.read(cx).pane_id);
+        self.pending_handoff = None;
+        let guide = build_handoff_guide_prompt(&rel_doc_display, None);
+        launch_relay(&new_slot, target_agent, guide, window, cx);
         self.remember_active_pane(window, cx);
         self.maximized = None;
         let new_tab = Tab::new(Pane::leaf(new_slot));
@@ -548,8 +767,7 @@ impl Tty7App {
             spawn_group.seat(&new_tab);
         }
 
-        // Insert right above the source tab so the sidebar shows `[接棒 #N]`
-        // directly above `[已交棒]`, matching the relay arrow direction.
+        // Keep the receiving tab immediately above its source.
         let insert_at = source_index;
         self.tabs.insert(insert_at, new_tab);
         self.active = insert_at;
@@ -570,13 +788,13 @@ impl Tty7App {
         {
             let next_baton = chain.nodes.iter().map(|n| n.baton_index).max().unwrap_or(1) + 1;
             if let Some(src) = chain.node_mut(source_tab_id) {
-                src.handed_off = true;
                 if src.agent.is_none() {
                     src.agent = source_agent;
                 }
             }
             chain.nodes.push(HandoffNode {
                 tab_id: new_tab_id,
+                receipt: Some(receipt),
                 baton_index: next_baton,
                 agent: Some(target_agent),
                 label: next_label,
@@ -590,15 +808,17 @@ impl Tty7App {
                 nodes: vec![
                     HandoffNode {
                         tab_id: source_tab_id,
+                        receipt: None,
                         baton_index: 1,
                         agent: source_agent,
                         label: origin_short,
                         doc_path: Some(full_doc_path.clone()),
                         goal: None,
-                        handed_off: true,
+                        handed_off: false,
                     },
                     HandoffNode {
                         tab_id: new_tab_id,
+                        receipt: Some(receipt),
                         baton_index: 2,
                         agent: Some(target_agent),
                         label: next_label,
@@ -780,7 +1000,7 @@ impl Tty7App {
                 ))
                 .child(dialog::button(
                     "handoff-confirm",
-                    t(L10nKey::HandoffDialogConfirm),
+                    t(L10nKey::RelayPreviewButton),
                     Tone::Primary,
                     true,
                     rungs,
@@ -908,7 +1128,12 @@ impl Tty7App {
         let muted = cx.theme().muted_foreground;
         let divider = cx.theme().sidebar_border;
 
-        let badge_text = if current.baton_index > 1 {
+        let awaiting = chain.awaiting_receipt(active_tab_id);
+        let badge_text = if awaiting || (next.is_some() && !current.handed_off) {
+            t(L10nKey::HandoffAwaitingReceipt).to_string()
+        } else if current.handed_off {
+            t(L10nKey::HandoffBadgePassed).to_string()
+        } else if current.baton_index > 1 {
             t_fmt(
                 L10nKey::HandoffBadgeReceived,
                 &[("n", &current.baton_index.to_string())],
@@ -976,6 +1201,67 @@ impl Tty7App {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(6.))
+                    .when(next.is_some() && !current.handed_off, |bar| {
+                        bar.child(
+                            div()
+                                .id("handoff-cancel-receipt")
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .child(t(L10nKey::Cancel))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(index) = this
+                                        .handoff_chains
+                                        .iter()
+                                        .position(|c| c.node(active_tab_id).is_some())
+                                    {
+                                        let chain = &mut this.handoff_chains[index];
+                                        chain.cancel_receipt(active_tab_id);
+                                        if chain.nodes.len() == 1 {
+                                            this.handoff_chains.remove(index);
+                                        }
+                                        this.save_session(cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(awaiting, |bar| {
+                        let guide = current
+                            .doc_path
+                            .as_ref()
+                            .map(|path| build_handoff_guide_prompt(&path.to_string_lossy(), None));
+                        bar.when_some(guide, |bar, guide| {
+                            bar.child(
+                                div()
+                                    .id("handoff-copy-guide")
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .child(t(L10nKey::RelayCopyGuide))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            guide.clone(),
+                                        ))
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("handoff-confirm")
+                                .debug_selector(|| "handoff-confirm".into())
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(success)
+                                .child(t(L10nKey::HandoffConfirmReceipt))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if !this.confirm_handoff(active_tab_id, cx) {
+                                        window.push_notification(
+                                            t(L10nKey::HandoffTargetUnavailable),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                    })
                     .when_some(doc_path, |bar, path| {
                         bar.child(
                             h_flex()
@@ -1119,6 +1405,14 @@ impl Tty7App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_blocks_work_and_approval_but_accepts_idle_and_done() {
+        assert!(relay_busy(Some(AgentStatus::Working)));
+        assert!(relay_busy(Some(AgentStatus::Waiting)));
+        assert!(!relay_busy(Some(AgentStatus::Idle)));
+        assert!(!relay_busy(Some(AgentStatus::Done)));
+    }
 
     #[test]
     fn handoff_candidates_allow_only_configured_relay_agents_and_fallback() {
