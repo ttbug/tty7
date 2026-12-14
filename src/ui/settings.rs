@@ -460,6 +460,21 @@ fn settings_search_entries() -> &'static [SearchEntry] {
             keywords: SettingsSearchImageOpacityKeywords,
         },
         SearchEntry {
+            section: Appearance,
+            title: SettingsAtmosphere,
+            keywords: SettingsSearchAtmosphereKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsAtmosphereIntensity,
+            keywords: SettingsSearchAtmosphereIntensityKeywords,
+        },
+        SearchEntry {
+            section: Appearance,
+            title: SettingsAtmosphereStaticEco,
+            keywords: SettingsSearchAtmosphereStaticEcoKeywords,
+        },
+        SearchEntry {
             section: Terminal,
             title: SettingsProgram,
             keywords: SettingsSearchProgramKeywords,
@@ -929,6 +944,9 @@ impl SearchEntry {
             L10nKey::SettingsSyncWithSystem => "theme_follow_system",
             L10nKey::SettingsLegiblePalette => "theme_legible_palette",
             L10nKey::SettingsThemeIntroTitle => "theme_preset",
+            L10nKey::SettingsAtmosphere => "atmosphere_preset",
+            L10nKey::SettingsAtmosphereIntensity => "atmosphere_intensity",
+            L10nKey::SettingsAtmosphereStaticEco => "atmosphere_static_eco",
             L10nKey::SettingsAppHttpProxy => "http_proxy",
             L10nKey::SettingsOpenFilesCommand => "link_file_command",
             L10nKey::OpenFilesWith => "link_file_open",
@@ -948,6 +966,9 @@ impl SearchEntry {
             L10nKey::SettingsLanguage => t(L10nKey::SettingsLanguageDesc),
             L10nKey::SettingsSyncWithSystem => t(L10nKey::SettingsSyncWithSystemDesc),
             L10nKey::SettingsLegiblePalette => t(L10nKey::SettingsLegiblePaletteDesc),
+            L10nKey::SettingsAtmosphere => t(L10nKey::SettingsAtmosphereDesc),
+            L10nKey::SettingsAtmosphereIntensity => t(L10nKey::SettingsAtmosphereIntensityDesc),
+            L10nKey::SettingsAtmosphereStaticEco => t(L10nKey::SettingsAtmosphereStaticEcoDesc),
             L10nKey::SettingsOpacity => t(L10nKey::SettingsOpacityDesc),
             L10nKey::SettingsBlur => t(L10nKey::SettingsBlurDesc),
             L10nKey::SettingsBackdrop => t(L10nKey::SettingsBackdropDesc),
@@ -1133,6 +1154,13 @@ impl SearchEntry {
                 cfg.theme_preset != defaults.theme_preset
                     || cfg.theme_preset_light != defaults.theme_preset_light
                     || cfg.theme_preset_dark != defaults.theme_preset_dark
+            }
+            L10nKey::SettingsAtmosphere => cfg.atmosphere_preset != defaults.atmosphere_preset,
+            L10nKey::SettingsAtmosphereIntensity => {
+                (cfg.atmosphere_intensity - defaults.atmosphere_intensity).abs() > 0.005
+            }
+            L10nKey::SettingsAtmosphereStaticEco => {
+                cfg.atmosphere_static_eco != defaults.atmosphere_static_eco
             }
             L10nKey::SettingsAppHttpProxy => cfg.http_proxy != defaults.http_proxy,
             L10nKey::SettingsOpenFilesCommand => {
@@ -4531,5 +4559,88 @@ mod gpui_tests {
             vcx.update(|_, cx| cx.global::<Config>().sidebar_show_recent_tasks),
             "resetting the row should restore the default (on)"
         );
+    }
+
+    #[gpui::test]
+    fn appearance_atmosphere_settings_search_modify_and_reset(cx: &mut TestAppContext) {
+        use super::{entry_matches, settings_search_entries};
+        use crate::core::config::AtmospherePreset;
+        use crate::ui::i18n::{L10nKey, t};
+        crate::core::config::pin_test_config_dir();
+        let (app, mut vcx) = harness(cx);
+        vcx.simulate_resize(size(px(1100.), px(1600.)));
+
+        let preset_entry = settings_search_entries()
+            .iter()
+            .find(|e| e.title == L10nKey::SettingsAtmosphere)
+            .unwrap();
+        let preset_name = t(L10nKey::SettingsAtmosphere);
+        for query in ["atmosphere_preset", preset_name] {
+            assert!(
+                entry_matches(preset_entry, query),
+                "expected SettingsAtmosphere hit for query {query:?}"
+            );
+        }
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.open_settings_then(window, cx, |this, window, cx| {
+                this.navigate_settings(
+                    SettingsSection::Appearance,
+                    Some(L10nKey::SettingsAtmosphere),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        app.update_in(&mut vcx, |app, _, cx| {
+            app.set_atmosphere_preset(AtmospherePreset::Rain, cx);
+            app.set_atmosphere_intensity(0.90, cx);
+            app.set_atmosphere_static_eco(true, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        vcx.update(|_, cx| {
+            let cfg = cx.global::<Config>();
+            assert_eq!(cfg.atmosphere_preset, AtmospherePreset::Rain);
+            assert!((cfg.atmosphere_intensity - 0.90).abs() < 1e-4);
+            assert!(cfg.atmosphere_static_eco);
+            let modified_titles: Vec<_> = settings_search_entries()
+                .iter()
+                .filter(|e| e.modified(cfg))
+                .map(|e| e.title)
+                .collect();
+            assert!(modified_titles.contains(&L10nKey::SettingsAtmosphere));
+            assert!(modified_titles.contains(&L10nKey::SettingsAtmosphereIntensity));
+            assert!(modified_titles.contains(&L10nKey::SettingsAtmosphereStaticEco));
+        });
+
+        app.update_in(&mut vcx, |app, window, cx| {
+            app.reset_settings_value(L10nKey::SettingsAtmosphere, window, cx);
+            app.reset_settings_value(L10nKey::SettingsAtmosphereIntensity, window, cx);
+            app.reset_settings_value(L10nKey::SettingsAtmosphereStaticEco, window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        vcx.update(|_, cx| {
+            let cfg = cx.global::<Config>();
+            assert_eq!(cfg.atmosphere_preset, AtmospherePreset::Off);
+            assert!(
+                (cfg.atmosphere_intensity - crate::core::config::ATMOSPHERE_INTENSITY_DEFAULT)
+                    .abs()
+                    < 1e-4
+            );
+            assert!(!cfg.atmosphere_static_eco);
+        });
     }
 }

@@ -1144,6 +1144,7 @@ pub struct Tty7App {
     /// The blink phase of a working agent's status dot.
     pub(crate) working_dot_on: bool,
     pub(crate) sidebar_tree_pulse: Rc<crate::ui::tab_sidebar::SidebarTreePulse>,
+    pub(crate) atmosphere: Entity<crate::ui::atmosphere::AtmosphereView>,
     pub(crate) shells: ShellInventory,
     pub(crate) shells_host: HostId,
     pub(crate) loopback_panel: LoopbackForwardPanelState,
@@ -1718,6 +1719,12 @@ impl Tty7App {
             crate::ui::right_panel::shown_tab(cx.global::<Config>().right_panel_tab);
         let scm_graph_expanded = cx.global::<Config>().scm_graph_expanded;
         let sidebar_collapsed = cx.global::<Config>().sidebar_collapsed;
+        let atmosphere_cfg =
+            crate::ui::atmosphere::AtmosphereConfig::from_config(cx.global::<Config>());
+        let window_active = window.is_window_active();
+        let atmosphere = cx.new(|cx| {
+            crate::ui::atmosphere::AtmosphereView::new(atmosphere_cfg, window_active, cx)
+        });
         let config_watch = cx.observe_global_in::<Config>(window, |this, window, cx| {
             this.reload_from_config(window, cx)
         });
@@ -1743,7 +1750,10 @@ impl Tty7App {
             // A modifier released over another window never reports here, so a
             // Ctrl+Tab panel would hang waiting for a commit that cannot come.
             this.switcher_release_hold(cx);
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            this.atmosphere
+                .update(cx, |atmo, cx| atmo.set_window_active(active, cx));
+            if active {
                 WorkspaceStore::focus(cx, this.workspace);
                 this.refresh_git_status_all(cx);
             }
@@ -1873,6 +1883,7 @@ impl Tty7App {
             home_cursor_on: true,
             working_dot_on: true,
             sidebar_tree_pulse: Rc::default(),
+            atmosphere,
             shells: ShellInventory::default(),
             shells_host: HostId::LOCAL,
             loopback_panel: LoopbackForwardPanelState {
@@ -4144,6 +4155,51 @@ impl Tty7App {
             self.sidebar_recent.last_fetched = None;
         }
         self.update_config(cx, |cfg| cfg.sidebar_show_recent_tasks = on);
+    }
+
+    fn sync_atmosphere(&self, cx: &mut Context<Self>) {
+        let cfg = crate::ui::atmosphere::AtmosphereConfig::from_config(cx.global::<Config>());
+        self.atmosphere
+            .update(cx, |atmo, cx| atmo.set_config(cfg, cx));
+    }
+
+    pub(crate) fn set_atmosphere_preset(
+        &mut self,
+        preset: crate::core::config::AtmospherePreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config(cx, |cfg| cfg.atmosphere_preset = preset);
+        self.sync_atmosphere(cx);
+    }
+
+    pub(crate) fn preview_atmosphere_intensity(&mut self, intensity: f32, cx: &mut Context<Self>) {
+        let clamped = intensity.clamp(
+            crate::core::config::ATMOSPHERE_INTENSITY_MIN,
+            crate::core::config::ATMOSPHERE_INTENSITY_MAX,
+        );
+        cx.global_mut::<Config>().atmosphere_intensity = clamped;
+        self.sync_atmosphere(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_atmosphere_intensity(&mut self, intensity: f32, cx: &mut Context<Self>) {
+        let clamped = intensity.clamp(
+            crate::core::config::ATMOSPHERE_INTENSITY_MIN,
+            crate::core::config::ATMOSPHERE_INTENSITY_MAX,
+        );
+        self.update_config(cx, |cfg| cfg.atmosphere_intensity = clamped);
+        self.sync_atmosphere(cx);
+    }
+
+    pub(crate) fn set_atmosphere_static_eco(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_config(cx, |cfg| cfg.atmosphere_static_eco = on);
+        self.sync_atmosphere(cx);
+    }
+
+    pub(crate) fn trigger_atmosphere_easter_egg(&mut self, cx: &mut Context<Self>) {
+        let accent = cx.theme().accent;
+        self.atmosphere
+            .update(cx, |atmo, cx| atmo.trigger_easter_egg(accent, cx));
     }
 
     pub(crate) fn toggle_tab_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -7653,6 +7709,15 @@ impl Tty7App {
             L10nKey::SettingsBackdrop => {
                 self.set_window_backdrop(defaults.window_backdrop, window, cx)
             }
+            L10nKey::SettingsAtmosphere => {
+                self.set_atmosphere_preset(defaults.atmosphere_preset, cx)
+            }
+            L10nKey::SettingsAtmosphereIntensity => {
+                self.set_atmosphere_intensity(defaults.atmosphere_intensity, cx)
+            }
+            L10nKey::SettingsAtmosphereStaticEco => {
+                self.set_atmosphere_static_eco(defaults.atmosphere_static_eco, cx)
+            }
             L10nKey::SettingsFontLigatures => self.set_font_ligatures(
                 defaults
                     .font_features
@@ -8415,6 +8480,7 @@ impl Tty7App {
 
     fn reload_from_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         apply_theme(Some(window), cx);
+        self.sync_atmosphere(cx);
         let config = cx.global::<Config>().clone();
         if config.cursor_style != self.terminal_cursor_style
             || config.scrollback_limit != self.terminal_scrollback_limit
@@ -10043,6 +10109,7 @@ impl Render for Tty7App {
         } else {
             (overlays, Vec::new())
         };
+        let has_fill_overlay = !column_overlays.is_empty() || !hoisted_overlays.is_empty();
         let panel_px = if right_panel.is_some() {
             self.right_panel_px(window, cx)
         } else {
@@ -10209,6 +10276,13 @@ impl Render for Tty7App {
                     .bg(settings_bg)
                     .child(self.render_settings(window, cx))
             });
+
+        let preview_active = self.settings_window.is_some();
+        let covered_by_overlay = settings_overlay.is_some() || has_fill_overlay;
+        self.atmosphere.update(cx, |atmo, cx| {
+            atmo.set_preview_active(preview_active, cx);
+            atmo.set_covered_by_overlay(covered_by_overlay, cx);
+        });
 
         let root =
             div()
@@ -10674,6 +10748,13 @@ impl Render for Tty7App {
                 .on_action(cx.listener(|_, _: &OpenDiscord, _window, cx| cx.open_url(DISCORD_URL)))
                 .on_action(cx.listener(|_, _: &ReportIssue, _window, cx| cx.open_url(ISSUES_URL)))
                 .children(bg_image)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .child(self.atmosphere.clone()),
+                )
                 .child(main_layout)
                 // Window-level because the strip lives in the title bar and the
                 // sidebar down the side: the caret between two tabs is in

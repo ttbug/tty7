@@ -1271,6 +1271,39 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSearchFilesShowHiddenKeywords => {
             "隐藏 隐藏文件 点文件 文件树 显示 hidden dotfiles"
         }
+        L10nKey::SettingsAtmosphereSection => "氛围",
+        L10nKey::SettingsAtmosphere => "环境氛围",
+        L10nKey::SettingsAtmosphereDesc => {
+            "在整窗底层叠加轻量 GPU 渲染的天气或夜空氛围，随深浅主题自动适配配色。"
+        }
+        L10nKey::SettingsAtmosphereOff => "关闭",
+        L10nKey::SettingsAtmosphereRain => "电影雷雨夜",
+        L10nKey::SettingsAtmosphereSnow => "冬夜初雪",
+        L10nKey::SettingsAtmosphereStarfall => "深空星雨",
+        L10nKey::SettingsAtmosphereFirefly => "夏夜萤火",
+        L10nKey::SettingsAtmosphereIntensity => "氛围强度",
+        L10nKey::SettingsAtmosphereIntensityDesc => "调节当前氛围的粒子密度与视觉存在感。",
+        L10nKey::SettingsAtmosphereIntensityRain => "雨势强度",
+        L10nKey::SettingsAtmosphereIntensitySnow => "雪势强度",
+        L10nKey::SettingsAtmosphereIntensityStarfall => "星点密度",
+        L10nKey::SettingsAtmosphereIntensityFirefly => "萤火密度",
+        L10nKey::SettingsAtmosphereStaticEco => "静态省电",
+        L10nKey::SettingsAtmosphereStaticEcoDesc => {
+            "只保留柔和静态光晕，彻底以 0 fps 运行且不触发定时唤醒。"
+        }
+        L10nKey::SettingsAtmosphereEasterEgg => "特效彩蛋",
+        L10nKey::SettingsAtmosphereEasterEggDesc => "立即在主窗口触发一次当前氛围的专属瞬时特效。",
+        L10nKey::SettingsAtmosphereEasterEggRain => "触发闪电",
+        L10nKey::SettingsAtmosphereEasterEggSnow => "触发吹雪",
+        L10nKey::SettingsAtmosphereEasterEggStarfall => "触发流星雨",
+        L10nKey::SettingsAtmosphereEasterEggFirefly => "触发萤潮",
+        L10nKey::SettingsSearchAtmosphereKeywords => {
+            "氛围 环境 天气 下雨 雷雨 下雪 星雨 萤火虫 背景 atmosphere rain snow starfall firefly"
+        }
+        L10nKey::SettingsSearchAtmosphereIntensityKeywords => "氛围 强度 雨势 雪势 密度 intensity",
+        L10nKey::SettingsSearchAtmosphereStaticEcoKeywords => {
+            "静态 省电 休眠 0fps static eco power"
+        }
         L10nKey::EditorGoToLinePlaceholder => "行号，或 行:列（1–{total}）",
         L10nKey::EditorGoToSymbolAction => "跳转到编辑器中的符号…",
         L10nKey::EditorNavigateBack => "后退",

@@ -3,6 +3,8 @@
 
 use std::rc::Rc;
 
+use gpui_component::ActiveTheme as _;
+
 use super::kit::{self, BtnKind, Stepper, Tk, fs};
 use super::shell::{MenuEntry, SearchOption};
 use super::*;
@@ -445,6 +447,7 @@ impl Tty7App {
 
         let mut groups = vec![self.render_theme_group(cx)];
         groups.extend(self.render_theme_editor_group(cx));
+        groups.push(self.render_atmosphere_section(cx));
         groups.push(
             self.settings_group(
                 Some(t(L10nKey::SettingsTerminalFontGroup)),
@@ -708,6 +711,336 @@ impl Tty7App {
             .into_any_element(),
         );
         self.settings_group(Some(t(L10nKey::SettingsTransparency)), None, rows, cx)
+    }
+
+    fn render_atmosphere_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::core::config::{
+            ATMOSPHERE_INTENSITY_MAX, ATMOSPHERE_INTENSITY_MIN, AtmospherePreset,
+        };
+        let tk = Tk::of(cx);
+        let cfg = cx.global::<Config>();
+        let preset = cfg.atmosphere_preset;
+        let intensity = cfg.atmosphere_intensity;
+        let static_eco = cfg.atmosphere_static_eco;
+        let dark = cx.theme().mode.is_dark();
+        let accent = cx.theme().accent;
+
+        let preset_label = |p: AtmospherePreset| match p {
+            AtmospherePreset::Off => t(L10nKey::SettingsAtmosphereOff),
+            AtmospherePreset::Rain => t(L10nKey::SettingsAtmosphereRain),
+            AtmospherePreset::Snow => t(L10nKey::SettingsAtmosphereSnow),
+            AtmospherePreset::Starfall => t(L10nKey::SettingsAtmosphereStarfall),
+            AtmospherePreset::Firefly => t(L10nKey::SettingsAtmosphereFirefly),
+        };
+
+        let motif = |p: AtmospherePreset| -> AnyElement {
+            let ink = if dark {
+                gpui::hsla(210. / 360., 0.45, 0.88, 0.72)
+            } else {
+                gpui::hsla(214. / 360., 0.36, 0.36, 0.65)
+            };
+            match p {
+                AtmospherePreset::Off => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(ink.opacity(0.45)),
+                    )
+                    .into_any_element(),
+                AtmospherePreset::Rain => div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(18.))
+                            .top(px(10.))
+                            .w(px(1.5))
+                            .h(px(14.))
+                            .rounded(px(1.))
+                            .bg(ink),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(38.))
+                            .top(px(18.))
+                            .w(px(1.5))
+                            .h(px(16.))
+                            .rounded(px(1.))
+                            .bg(ink.opacity(0.8)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(58.))
+                            .top(px(8.))
+                            .w(px(1.5))
+                            .h(px(12.))
+                            .rounded(px(1.))
+                            .bg(ink.opacity(0.65)),
+                    )
+                    .into_any_element(),
+                AtmospherePreset::Snow => div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(18.))
+                            .top(px(14.))
+                            .w(px(5.))
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(ink),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(42.))
+                            .top(px(26.))
+                            .w(px(4.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(ink.opacity(0.8)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(62.))
+                            .top(px(12.))
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(ink.opacity(0.9)),
+                    )
+                    .into_any_element(),
+                AtmospherePreset::Starfall => div()
+                    .size_full()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(16.))
+                            .top(px(12.))
+                            .w(px(3.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(ink),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(36.))
+                            .top(px(16.))
+                            .w(px(28.))
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(ink.opacity(0.9)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(66.))
+                            .top(px(30.))
+                            .w(px(2.5))
+                            .h(px(2.5))
+                            .rounded_full()
+                            .bg(ink.opacity(0.75)),
+                    )
+                    .into_any_element(),
+                AtmospherePreset::Firefly => {
+                    let glow = if dark {
+                        gpui::hsla(76. / 360., 0.90, 0.68, 0.92)
+                    } else {
+                        gpui::hsla(44. / 360., 0.80, 0.45, 0.85)
+                    };
+                    div()
+                        .size_full()
+                        .relative()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(22.))
+                                .top(px(18.))
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(glow),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(52.))
+                                .top(px(12.))
+                                .w(px(5.))
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(glow.opacity(0.75)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(64.))
+                                .top(px(29.))
+                                .w(px(4.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(glow.opacity(0.65)),
+                        )
+                        .into_any_element()
+                }
+            }
+        };
+
+        let cards = h_flex().flex_wrap().gap(px(10.)).children(
+            AtmospherePreset::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(ix, p)| {
+                    let on = p == preset;
+                    v_flex()
+                        .id(("atmosphere-preset-card", ix))
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .w(px(86.))
+                                .h(px(48.))
+                                .rounded(px(6.))
+                                .overflow_hidden()
+                                .bg(crate::ui::atmosphere::preset_card_gradient(p, dark))
+                                .shadow(if on {
+                                    vec![
+                                        kit::ring(tk.page, 1., false),
+                                        kit::ring(accent, 2., false),
+                                    ]
+                                } else {
+                                    vec![kit::ring(tk.k15, 0.5, false)]
+                                })
+                                .child(motif(p)),
+                        )
+                        .child(
+                            div()
+                                .text_size(fs(12.))
+                                .text_color(if on { tk.fg } else { tk.muted })
+                                .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                                .child(preset_label(p)),
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_atmosphere_preset(p, cx)),
+                        )
+                }),
+        );
+
+        let preset_block = v_flex()
+            .py(px(12.))
+            .gap(px(10.))
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(fs(13.))
+                            .child(t(L10nKey::SettingsAtmosphere)),
+                    )
+                    .child(
+                        div()
+                            .text_size(fs(12.))
+                            .line_height(px(17.))
+                            .text_color(tk.muted)
+                            .child(t(L10nKey::SettingsAtmosphereDesc)),
+                    ),
+            )
+            .child(cards)
+            .into_any_element();
+
+        let mut rows = vec![preset_block];
+
+        if preset.is_active() {
+            let intensity_title = match preset {
+                AtmospherePreset::Rain => t(L10nKey::SettingsAtmosphereIntensityRain),
+                AtmospherePreset::Snow => t(L10nKey::SettingsAtmosphereIntensitySnow),
+                AtmospherePreset::Starfall => t(L10nKey::SettingsAtmosphereIntensityStarfall),
+                AtmospherePreset::Firefly => t(L10nKey::SettingsAtmosphereIntensityFirefly),
+                AtmospherePreset::Off => t(L10nKey::SettingsAtmosphereIntensity),
+            };
+            let app = cx.entity().downgrade();
+            let release_app = app.clone();
+            let intensity_control = kit::slider(
+                "atmosphere-intensity",
+                (intensity - ATMOSPHERE_INTENSITY_MIN)
+                    / (ATMOSPHERE_INTENSITY_MAX - ATMOSPHERE_INTENSITY_MIN),
+                format!("{:.0}%", intensity * 100.),
+                &tk,
+                Rc::new(move |f, _window, cx| {
+                    let v = ((ATMOSPHERE_INTENSITY_MIN
+                        + f * (ATMOSPHERE_INTENSITY_MAX - ATMOSPHERE_INTENSITY_MIN))
+                        * 100.)
+                        .round()
+                        / 100.;
+                    let _ = app.update(cx, |this, cx| this.preview_atmosphere_intensity(v, cx));
+                }),
+                Rc::new(move |_window, cx| {
+                    let _ = release_app.update(cx, |this, cx| this.persist_settings_config(cx));
+                }),
+            );
+            let static_eco_control = self.settings_switch(
+                "atmosphere-static-eco",
+                static_eco,
+                cx,
+                |this, on, _, cx| this.set_atmosphere_static_eco(on, cx),
+            );
+            let egg_label = match preset {
+                AtmospherePreset::Rain => t(L10nKey::SettingsAtmosphereEasterEggRain),
+                AtmospherePreset::Snow => t(L10nKey::SettingsAtmosphereEasterEggSnow),
+                AtmospherePreset::Starfall => t(L10nKey::SettingsAtmosphereEasterEggStarfall),
+                AtmospherePreset::Firefly => t(L10nKey::SettingsAtmosphereEasterEggFirefly),
+                AtmospherePreset::Off => t(L10nKey::SettingsAtmosphereEasterEgg),
+            };
+            let egg_button = self
+                .settings_button("atmosphere-easter-egg", egg_label, cx, |this, _, cx| {
+                    this.trigger_atmosphere_easter_egg(cx)
+                })
+                .into_any_element();
+
+            rows.push(
+                self.settings_row(
+                    intensity_title,
+                    t(L10nKey::SettingsAtmosphereIntensityDesc),
+                    intensity_control,
+                    cx,
+                )
+                .into_any_element(),
+            );
+            rows.push(
+                self.settings_row(
+                    t(L10nKey::SettingsAtmosphereStaticEco),
+                    t(L10nKey::SettingsAtmosphereStaticEcoDesc),
+                    static_eco_control,
+                    cx,
+                )
+                .into_any_element(),
+            );
+            rows.push(
+                self.settings_row(
+                    t(L10nKey::SettingsAtmosphereEasterEgg),
+                    t(L10nKey::SettingsAtmosphereEasterEggDesc),
+                    egg_button,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
+        self.settings_group(Some(t(L10nKey::SettingsAtmosphereSection)), None, rows, cx)
     }
 
     fn render_shell_group(&self, cx: &mut Context<Self>) -> AnyElement {

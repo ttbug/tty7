@@ -1359,6 +1359,45 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::SettingsSearchFilesShowHiddenKeywords => {
             "hidden dotfiles dot files folders tree sidebar gitignore env show"
         }
+        L10nKey::SettingsAtmosphereSection => "Atmosphere",
+        L10nKey::SettingsAtmosphere => "Ambient atmosphere",
+        L10nKey::SettingsAtmosphereDesc => {
+            "Layer subtle GPU-rendered weather or night-sky effects across the window, adapting automatically to light and dark themes."
+        }
+        L10nKey::SettingsAtmosphereOff => "Off",
+        L10nKey::SettingsAtmosphereRain => "Stormy Night",
+        L10nKey::SettingsAtmosphereSnow => "Winter Snow",
+        L10nKey::SettingsAtmosphereStarfall => "Deep Starfall",
+        L10nKey::SettingsAtmosphereFirefly => "Summer Fireflies",
+        L10nKey::SettingsAtmosphereIntensity => "Atmosphere intensity",
+        L10nKey::SettingsAtmosphereIntensityDesc => {
+            "Adjust how dense and vivid the active atmosphere particles appear."
+        }
+        L10nKey::SettingsAtmosphereIntensityRain => "Rain intensity",
+        L10nKey::SettingsAtmosphereIntensitySnow => "Snowfall intensity",
+        L10nKey::SettingsAtmosphereIntensityStarfall => "Star density",
+        L10nKey::SettingsAtmosphereIntensityFirefly => "Firefly density",
+        L10nKey::SettingsAtmosphereStaticEco => "Static eco mode",
+        L10nKey::SettingsAtmosphereStaticEcoDesc => {
+            "Keep only the ambient glow at 0 fps with zero timer wakeups."
+        }
+        L10nKey::SettingsAtmosphereEasterEgg => "Trigger effect",
+        L10nKey::SettingsAtmosphereEasterEggDesc => {
+            "Fire a one-shot signature burst for the active atmosphere preset."
+        }
+        L10nKey::SettingsAtmosphereEasterEggRain => "Trigger lightning",
+        L10nKey::SettingsAtmosphereEasterEggSnow => "Trigger snow squall",
+        L10nKey::SettingsAtmosphereEasterEggStarfall => "Trigger meteor shower",
+        L10nKey::SettingsAtmosphereEasterEggFirefly => "Trigger firefly tide",
+        L10nKey::SettingsSearchAtmosphereKeywords => {
+            "atmosphere ambient weather rain snow starfall firefly background effect"
+        }
+        L10nKey::SettingsSearchAtmosphereIntensityKeywords => {
+            "atmosphere intensity density rain snow star firefly amount"
+        }
+        L10nKey::SettingsSearchAtmosphereStaticEcoKeywords => {
+            "atmosphere static eco power battery 0fps pause"
+        }
         L10nKey::EditorGoToLinePlaceholder => "Line, or line:column (1–{total})",
         L10nKey::EditorGoToSymbolAction => "Go to Symbol in Editor…",
         L10nKey::EditorNavigateBack => "Go Back",

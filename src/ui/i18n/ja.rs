@@ -1423,6 +1423,45 @@ pub fn translate_ja(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSearchFilesShowHiddenKeywords => {
             "隠しファイル ドットファイル ファイルツリー 表示 hidden dotfiles"
         }
+        L10nKey::SettingsAtmosphereSection => "アンビエンス",
+        L10nKey::SettingsAtmosphere => "環境エフェクト",
+        L10nKey::SettingsAtmosphereDesc => {
+            "GPU 描画の天気や夜空エフェクトをウィンドウ全体に重ね、ライト／ダークテーマに合わせて自動調整します。"
+        }
+        L10nKey::SettingsAtmosphereOff => "オフ",
+        L10nKey::SettingsAtmosphereRain => "雷雨の夜",
+        L10nKey::SettingsAtmosphereSnow => "冬の初雪",
+        L10nKey::SettingsAtmosphereStarfall => "深空の星雨",
+        L10nKey::SettingsAtmosphereFirefly => "夏夜の蛍",
+        L10nKey::SettingsAtmosphereIntensity => "エフェクト強度",
+        L10nKey::SettingsAtmosphereIntensityDesc => {
+            "現在のアンビエンスの粒子密度と存在感を調整します。"
+        }
+        L10nKey::SettingsAtmosphereIntensityRain => "雨の強さ",
+        L10nKey::SettingsAtmosphereIntensitySnow => "雪の強さ",
+        L10nKey::SettingsAtmosphereIntensityStarfall => "星の密度",
+        L10nKey::SettingsAtmosphereIntensityFirefly => "蛍の密度",
+        L10nKey::SettingsAtmosphereStaticEco => "静的省電力モード",
+        L10nKey::SettingsAtmosphereStaticEcoDesc => {
+            "柔らかな環境光のみを 0 fps で維持し、タイマー起動を完全に停止します。"
+        }
+        L10nKey::SettingsAtmosphereEasterEgg => "エフェクト演出",
+        L10nKey::SettingsAtmosphereEasterEggDesc => {
+            "選択中のプリセットに応じた特別な演出を一度だけ発動します。"
+        }
+        L10nKey::SettingsAtmosphereEasterEggRain => "稲妻を発生",
+        L10nKey::SettingsAtmosphereEasterEggSnow => "吹雪を発生",
+        L10nKey::SettingsAtmosphereEasterEggStarfall => "流星群を発生",
+        L10nKey::SettingsAtmosphereEasterEggFirefly => "蛍の波を発生",
+        L10nKey::SettingsSearchAtmosphereKeywords => {
+            "アンビエンス 環境 天気 雨 雪 星 蛍 背景 atmosphere rain snow starfall firefly"
+        }
+        L10nKey::SettingsSearchAtmosphereIntensityKeywords => {
+            "アンビエンス 強度 雨量 雪量 密度 intensity"
+        }
+        L10nKey::SettingsSearchAtmosphereStaticEcoKeywords => {
+            "静的 省電力 バッテリー 0fps static eco power"
+        }
         L10nKey::EditorGoToLinePlaceholder => "行番号、または 行:列（1–{total}）",
         L10nKey::EditorGoToSymbolAction => "エディタ内のシンボルへ移動…",
         L10nKey::EditorNavigateBack => "戻る",

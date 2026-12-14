@@ -1474,6 +1474,45 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::SettingsSearchFilesShowHiddenKeywords => {
             "скрытые файлы точка дерево показать hidden dotfiles"
         }
+        L10nKey::SettingsAtmosphereSection => "Атмосфера",
+        L10nKey::SettingsAtmosphere => "Фоновая атмосфера",
+        L10nKey::SettingsAtmosphereDesc => {
+            "Добавляет мягкие GPU-эффекты погоды или ночного неба на всё окно с автоматической адаптацией к светлой и тёмной темам."
+        }
+        L10nKey::SettingsAtmosphereOff => "Выкл",
+        L10nKey::SettingsAtmosphereRain => "Грозовая ночь",
+        L10nKey::SettingsAtmosphereSnow => "Зимний снег",
+        L10nKey::SettingsAtmosphereStarfall => "Звёздный дождь",
+        L10nKey::SettingsAtmosphereFirefly => "Летние светлячки",
+        L10nKey::SettingsAtmosphereIntensity => "Интенсивность",
+        L10nKey::SettingsAtmosphereIntensityDesc => {
+            "Регулирует плотность и выразительность частиц выбранной атмосферы."
+        }
+        L10nKey::SettingsAtmosphereIntensityRain => "Сила дождя",
+        L10nKey::SettingsAtmosphereIntensitySnow => "Сила снега",
+        L10nKey::SettingsAtmosphereIntensityStarfall => "Плотность звёзд",
+        L10nKey::SettingsAtmosphereIntensityFirefly => "Плотность светлячков",
+        L10nKey::SettingsAtmosphereStaticEco => "Статичный экорежим",
+        L10nKey::SettingsAtmosphereStaticEcoDesc => {
+            "Оставляет только мягкое статичное свечение при 0 fps без пробуждений таймера."
+        }
+        L10nKey::SettingsAtmosphereEasterEgg => "Особый эффект",
+        L10nKey::SettingsAtmosphereEasterEggDesc => {
+            "Запускает разовый фирменный всплеск для активного эффекта."
+        }
+        L10nKey::SettingsAtmosphereEasterEggRain => "Вызвать молнию",
+        L10nKey::SettingsAtmosphereEasterEggSnow => "Вызвать метель",
+        L10nKey::SettingsAtmosphereEasterEggStarfall => "Вызвать звездопад",
+        L10nKey::SettingsAtmosphereEasterEggFirefly => "Волна светлячков",
+        L10nKey::SettingsSearchAtmosphereKeywords => {
+            "атмосфера погода дождь снег звёзды светлячки фон atmosphere rain snow starfall firefly"
+        }
+        L10nKey::SettingsSearchAtmosphereIntensityKeywords => {
+            "атмосфера интенсивность плотность дождь снег intensity"
+        }
+        L10nKey::SettingsSearchAtmosphereStaticEcoKeywords => {
+            "статичный эко режим экономия батареи 0fps static eco power"
+        }
         L10nKey::EditorGoToLinePlaceholder => "Строка или строка:столбец (1-{total})",
         L10nKey::EditorGoToSymbolAction => "Перейти к символу в редакторе…",
         L10nKey::EditorNavigateBack => "Назад",

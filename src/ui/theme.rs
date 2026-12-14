@@ -523,21 +523,20 @@ pub(crate) fn rail_surface_color(cx: &App) -> Hsla {
 }
 
 fn translucent_surface(base: Hsla, cx: &App) -> Hsla {
+    let config = cx.global::<Config>();
+    let theme = presets::by_id(cx, &effective_preset_id(cx));
+    let blur = config.window_blur.unwrap_or(theme.blur);
     let translucent = cx
         .try_global::<presets::ActiveBackground>()
         .and_then(|bg| bg.opacity)
         .is_some_and(|o| o < 1.0);
-    if !translucent {
-        return base;
+    if translucent && material_active(config.window_backdrop, blur) {
+        return base.alpha(0.15);
     }
-    let config = cx.global::<Config>();
-    let theme = presets::by_id(cx, &effective_preset_id(cx));
-    let blur = config.window_blur.unwrap_or(theme.blur);
-    if material_active(config.window_backdrop, blur) {
-        base.alpha(0.15)
-    } else {
-        base
+    if config.atmosphere_preset.is_active() {
+        return base.alpha(if theme.dark { 0.32 } else { 0.38 });
     }
+    base
 }
 
 /// The backdrop presets offered in the settings dropdown: everything the
@@ -1391,6 +1390,47 @@ mod tests {
             supported_backdrops_for(17_762),
             &[WindowBackdrop::Auto, WindowBackdrop::Off]
         );
+    }
+
+    #[gpui::test]
+    fn atmosphere_enables_translucent_panels_while_preserving_material_alpha(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::core::config::AtmospherePreset;
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            let mut cfg = Config::default();
+            cfg.theme_preset = "light".to_string();
+            cfg.atmosphere_preset = AtmospherePreset::Off;
+            cx.set_global(cfg);
+            apply_theme(None, cx);
+            assert!((workspace_surface_color(cx).a - 1.0).abs() < 1e-4);
+            assert!((rail_surface_color(cx).a - 1.0).abs() < 1e-4);
+
+            // Light theme with Rain -> 0.38 alpha so atmosphere shines through cleanly.
+            cx.global_mut::<Config>().atmosphere_preset = AtmospherePreset::Rain;
+            assert!((workspace_surface_color(cx).a - 0.38).abs() < 1e-4);
+            assert!((rail_surface_color(cx).a - 0.38).abs() < 1e-4);
+
+            // Dark theme with Rain -> 0.32 alpha.
+            cx.global_mut::<Config>().theme_preset = "dark".to_string();
+            apply_theme(None, cx);
+            assert!((workspace_surface_color(cx).a - 0.32).abs() < 1e-4);
+            assert!((rail_surface_color(cx).a - 0.32).abs() < 1e-4);
+
+            // Material translucency (Windows backdrop material) still keeps its 0.15 priority.
+            cx.global_mut::<Config>().window_backdrop = crate::core::config::WindowBackdrop::Blur;
+            cx.global_mut::<Config>().window_blur = Some(true);
+            cx.global_mut::<Config>().window_opacity = Some(0.8);
+            apply_theme(None, cx);
+            let expected = if material_active(crate::core::config::WindowBackdrop::Blur, true) {
+                0.15
+            } else {
+                0.32
+            };
+            assert!((workspace_surface_color(cx).a - expected).abs() < 1e-4);
+            assert!((rail_surface_color(cx).a - expected).abs() < 1e-4);
+        });
     }
 }
 

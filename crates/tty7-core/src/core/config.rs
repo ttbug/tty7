@@ -176,6 +176,15 @@ pub struct Config {
     pub window_blur: Option<bool>,
     #[serde(default, deserialize_with = "de_lenient")]
     pub window_backdrop: WindowBackdrop,
+    /// Ambient atmosphere preset layered subtly across the window (`off` by default).
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub atmosphere_preset: AtmospherePreset,
+    /// Particle / glow intensity for the active atmosphere preset (`0.2..=1.0`).
+    #[serde(default = "default_atmosphere_intensity")]
+    pub atmosphere_intensity: f32,
+    /// Keep the atmosphere static (0 fps) when enabled to eliminate timer wakeups.
+    #[serde(default)]
+    pub atmosphere_static_eco: bool,
     #[serde(default = "default_true")]
     pub dim_inactive_panes: bool,
     /// Paint the title bar's buttons — new tab and the two panel toggles —
@@ -646,6 +655,32 @@ pub enum WindowBackdrop {
     Off,
 }
 
+/// Ambient atmosphere effect layered across the workspace window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AtmospherePreset {
+    #[default]
+    Off,
+    Rain,
+    Snow,
+    Starfall,
+    Firefly,
+}
+
+impl AtmospherePreset {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Rain,
+        Self::Snow,
+        Self::Starfall,
+        Self::Firefly,
+    ];
+
+    pub fn is_active(self) -> bool {
+        self != Self::Off
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NotifyMode {
@@ -814,6 +849,9 @@ impl Default for Config {
             window_opacity: None,
             window_blur: None,
             window_backdrop: WindowBackdrop::default(),
+            atmosphere_preset: AtmospherePreset::default(),
+            atmosphere_intensity: ATMOSPHERE_INTENSITY_DEFAULT,
+            atmosphere_static_eco: false,
             dim_inactive_panes: true,
             auto_hide_titlebar_buttons: false,
             keybindings: HashMap::new(),
@@ -1121,6 +1159,12 @@ impl Config {
             .window_opacity
             .filter(|o| o.is_finite())
             .map(|o| o.clamp(0.2, 1.0));
+        if !self.atmosphere_intensity.is_finite() || self.atmosphere_intensity <= 0.0 {
+            self.atmosphere_intensity = ATMOSPHERE_INTENSITY_DEFAULT;
+        }
+        self.atmosphere_intensity = self
+            .atmosphere_intensity
+            .clamp(ATMOSPHERE_INTENSITY_MIN, ATMOSPHERE_INTENSITY_MAX);
         if !self.sidebar_width.is_finite() || self.sidebar_width <= 0.0 {
             self.sidebar_width = default_sidebar_width();
         }
@@ -1688,6 +1732,14 @@ pub const FONT_SIZE_MAX: f32 = 256.0;
 pub const LINE_HEIGHT_MIN: f32 = 0.5;
 pub const LINE_HEIGHT_MAX: f32 = 4.0;
 
+pub const ATMOSPHERE_INTENSITY_MIN: f32 = 0.2;
+pub const ATMOSPHERE_INTENSITY_MAX: f32 = 1.0;
+pub const ATMOSPHERE_INTENSITY_DEFAULT: f32 = 0.65;
+
+fn default_atmosphere_intensity() -> f32 {
+    ATMOSPHERE_INTENSITY_DEFAULT
+}
+
 fn default_ui_font_size() -> f32 {
     UI_FONT_SIZE_DEFAULT
 }
@@ -1982,6 +2034,66 @@ mod tests {
         let json = serde_json::to_string(&off).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(!back.dim_inactive_panes);
+    }
+
+    #[test]
+    fn atmosphere_defaults_round_trip_and_sanitize() {
+        let def = Config::default();
+        assert_eq!(def.atmosphere_preset, AtmospherePreset::Off);
+        assert_eq!(def.atmosphere_intensity, ATMOSPHERE_INTENSITY_DEFAULT);
+        assert!(!def.atmosphere_static_eco);
+
+        // Old config without atmosphere keys retains safe defaults.
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert_eq!(old.atmosphere_preset, AtmospherePreset::Off);
+        assert_eq!(old.atmosphere_intensity, ATMOSPHERE_INTENSITY_DEFAULT);
+        assert!(!old.atmosphere_static_eco);
+
+        // Unknown preset falls back leniently to Off without failing Config.
+        let bad: Config = serde_json::from_str(r#"{"atmosphere_preset": "tornado"}"#).unwrap();
+        assert_eq!(bad.atmosphere_preset, AtmospherePreset::Off);
+
+        // All presets, intensity and static_eco round-trip cleanly.
+        for preset in AtmospherePreset::ALL {
+            let mut cfg = Config::default();
+            cfg.atmosphere_preset = preset;
+            cfg.atmosphere_intensity = 0.85;
+            cfg.atmosphere_static_eco = true;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let back: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.atmosphere_preset, preset);
+            assert!((back.atmosphere_intensity - 0.85).abs() < 1e-6);
+            assert!(back.atmosphere_static_eco);
+        }
+
+        // sanitize() clamps out-of-range, negative, and NaN intensity values.
+        let mut low = Config {
+            atmosphere_intensity: 0.05,
+            ..Config::default()
+        };
+        low.sanitize();
+        assert_eq!(low.atmosphere_intensity, ATMOSPHERE_INTENSITY_MIN);
+
+        let mut high = Config {
+            atmosphere_intensity: 2.5,
+            ..Config::default()
+        };
+        high.sanitize();
+        assert_eq!(high.atmosphere_intensity, ATMOSPHERE_INTENSITY_MAX);
+
+        let mut neg = Config {
+            atmosphere_intensity: -1.0,
+            ..Config::default()
+        };
+        neg.sanitize();
+        assert_eq!(neg.atmosphere_intensity, ATMOSPHERE_INTENSITY_DEFAULT);
+
+        let mut nan = Config {
+            atmosphere_intensity: f32::NAN,
+            ..Config::default()
+        };
+        nan.sanitize();
+        assert_eq!(nan.atmosphere_intensity, ATMOSPHERE_INTENSITY_DEFAULT);
     }
 
     #[test]

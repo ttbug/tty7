@@ -2,6 +2,7 @@ pub mod agent_launch;
 pub mod agent_wheel;
 pub mod app;
 pub mod assets;
+pub mod atmosphere;
 pub mod code_editor;
 pub mod context_watermark;
 pub mod dialog;
