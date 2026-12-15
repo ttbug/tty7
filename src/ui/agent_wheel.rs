@@ -5,8 +5,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Bounds, Context, Hsla, Pixels, SharedString, Size,
-    Window, canvas, div, ease_out_quint, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, BorderStyle, Bounds, BoxShadow, Context, Corners,
+    Edges, Hsla, Pixels, SharedString, Size, Window, canvas, div, ease_out_quint, point,
+    prelude::*, px,
 };
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
@@ -15,15 +16,17 @@ use crate::core::config::Config;
 use crate::core::group_key::{AutoKey, GroupKey};
 use crate::ui::app::Tty7App;
 
-const WHEEL_SIZE: f32 = 280.;
+const WHEEL_SIZE: f32 = 224.;
 const WHEEL_RADIUS: f32 = WHEEL_SIZE * 0.5;
-const HUB_DIAMETER: f32 = 104.;
-const HUB_RADIUS: f32 = HUB_DIAMETER * 0.5;
-const ORBIT_RADIUS: f32 = 96.;
-const NODE_DIAMETER: f32 = 46.;
+const TRACK_OUTER_RADIUS: f32 = 103.;
+const ORBIT_RADIUS: f32 = 76.;
+const NODE_DIAMETER: f32 = 38.;
 const NODE_RADIUS: f32 = NODE_DIAMETER * 0.5;
+const TRACK_INNER_RADIUS: f32 = 49.;
+const HUB_DIAMETER: f32 = 86.;
+const HUB_RADIUS: f32 = HUB_DIAMETER * 0.5;
 const VIEWPORT_MARGIN: f32 = 12.;
-const LEAVE_MARGIN: f32 = 16.;
+const LEAVE_MARGIN: f32 = 14.;
 const ANCHOR_EXIT_RADIUS: f32 = 24.;
 const AUTO_CLOSE_DELAY: Duration = Duration::from_millis(120);
 const OPEN_ANIM_MS: u64 = 180;
@@ -55,6 +58,109 @@ pub(crate) struct AgentWheelState {
     pub(crate) leave_seq: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WheelPalette {
+    dark: bool,
+    outer_fill: Hsla,
+    outer_border: Hsla,
+    bevel_highlight: Hsla,
+    track_fill: Hsla,
+    track_outer_border: Hsla,
+    track_inner_border: Hsla,
+    hub_fill: Hsla,
+    hub_border: Hsla,
+    hub_inner_ring: Hsla,
+    node_fill: Hsla,
+    node_border: Hsla,
+    scrim: Hsla,
+}
+
+impl WheelPalette {
+    fn from_colors(
+        bg: Hsla,
+        popover: Hsla,
+        secondary: Hsla,
+        fg: Hsla,
+        border: Hsla,
+        scrim_ink: Hsla,
+    ) -> Self {
+        let bg = bg.alpha(1.0);
+        let popover = popover.alpha(1.0);
+        let secondary = secondary.alpha(1.0);
+        let fg = fg.alpha(1.0);
+        let border = border.alpha(1.0);
+        let scrim_ink = scrim_ink.alpha(1.0);
+        let dark = bg.l < 0.5;
+
+        if dark {
+            Self {
+                dark,
+                outer_fill: popover.blend(fg.opacity(0.015)),
+                outer_border: border.opacity(0.85),
+                bevel_highlight: fg.opacity(0.06),
+                track_fill: bg.blend(gpui::black().opacity(0.24)),
+                track_outer_border: gpui::black().opacity(0.32),
+                track_inner_border: fg.opacity(0.06),
+                hub_fill: popover.blend(fg.opacity(0.055)),
+                hub_border: border.opacity(0.80),
+                hub_inner_ring: fg.opacity(0.05),
+                node_fill: popover.blend(fg.opacity(0.045)),
+                node_border: border.opacity(0.65),
+                scrim: scrim_ink.opacity(0.20),
+            }
+        } else {
+            Self {
+                dark,
+                outer_fill: popover.blend(fg.opacity(0.025)),
+                outer_border: border.opacity(0.85),
+                bevel_highlight: gpui::white().opacity(0.65),
+                track_fill: secondary.blend(fg.opacity(0.03)),
+                track_outer_border: border.opacity(0.55),
+                track_inner_border: border.opacity(0.35),
+                hub_fill: popover.blend(gpui::white().opacity(0.85)),
+                hub_border: border.opacity(0.78),
+                hub_inner_ring: border.opacity(0.26),
+                node_fill: popover.blend(gpui::white().opacity(0.82)),
+                node_border: border.opacity(0.68),
+                scrim: scrim_ink.opacity(0.08),
+            }
+        }
+    }
+}
+
+fn wheel_accent_color(target: AgentWheelTarget, theme_accent: Hsla, dark: bool) -> Hsla {
+    match target {
+        AgentWheelTarget::Shell => theme_accent.alpha(1.0),
+        AgentWheelTarget::Agent(_) => {
+            let mut color: Hsla = gpui::rgb(item_glow_rgb(target)).into();
+            if !dark && color.l > 0.48 {
+                color.l = (color.l * 0.80).clamp(0.32, 0.46);
+            }
+            color
+        }
+    }
+}
+
+fn drop_shadow(color: Hsla, y: f32, blur: f32, spread: f32) -> BoxShadow {
+    BoxShadow {
+        color,
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset: false,
+    }
+}
+
+fn ring_shadow(color: Hsla, width: f32) -> BoxShadow {
+    BoxShadow {
+        color,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(width),
+        inset: false,
+    }
+}
+
 pub(crate) fn item_glow_rgb(target: AgentWheelTarget) -> u32 {
     match target {
         AgentWheelTarget::Agent(CLIAgent::Antigravity) => 0x38BDF8,
@@ -81,8 +187,8 @@ pub(crate) fn clamp_wheel_center(
     let min_pos = WHEEL_RADIUS + VIEWPORT_MARGIN;
     let max_x = (viewport.width.as_f32() - min_pos).max(min_pos);
     let max_y = (viewport.height.as_f32() - min_pos).max(min_pos);
-    let cx = (anchor.x.as_f32() + 76.).clamp(min_pos, max_x);
-    let cy = (anchor.y.as_f32() + 18.).clamp(min_pos, max_y);
+    let cx = (anchor.x.as_f32() + 60.).clamp(min_pos, max_x);
+    let cy = (anchor.y.as_f32() + 14.).clamp(min_pos, max_y);
     gpui::point(px(cx), px(cy))
 }
 
@@ -112,6 +218,26 @@ fn paint_circle_fill(window: &mut Window, center: gpui::Point<Pixels>, radius: f
         gpui::fill(circle_bounds(center, radius), color)
             .corner_radii(gpui::Corners::all(px(radius))),
     );
+}
+
+fn paint_circle_stroke(
+    window: &mut Window,
+    center: gpui::Point<Pixels>,
+    radius: f32,
+    width: f32,
+    color: Hsla,
+) {
+    if radius <= 0.5 || width <= 0. || color.a <= 0.001 {
+        return;
+    }
+    window.paint_quad(gpui::quad(
+        circle_bounds(center, radius),
+        Corners::all(px(radius)),
+        gpui::transparent_black(),
+        Edges::all(px(width)),
+        color,
+        BorderStyle::Solid,
+    ));
 }
 
 fn paint_arc_stroke(
@@ -175,7 +301,7 @@ fn render_wheel_icon(
             if let Some(path) = agent.colour_icon_path() {
                 gpui::img(path)
                     .flex_shrink_0()
-                    .size(px(20.))
+                    .size(px(17.))
                     .into_any_element()
             } else {
                 let tint = if selected {
@@ -188,7 +314,7 @@ fn render_wheel_icon(
                 gpui::svg()
                     .path(agent.icon_path())
                     .flex_shrink_0()
-                    .size(px(20.))
+                    .size(px(17.))
                     .text_color(tint)
                     .into_any_element()
             }
@@ -196,7 +322,7 @@ fn render_wheel_icon(
         AgentWheelTarget::Shell => gpui::svg()
             .path("icons/terminal.svg")
             .flex_shrink_0()
-            .size(px(19.))
+            .size(px(16.))
             .text_color(if selected { fg } else { muted })
             .into_any_element(),
     }
@@ -350,25 +476,22 @@ impl Tty7App {
         let center = clamp_wheel_center(state.anchor, window.viewport_size());
         let selected_idx = state.selected.min(WHEEL_ITEMS.len() - 1);
         let active_target = WHEEL_ITEMS[selected_idx];
-        let glow: Hsla = gpui::rgb(item_glow_rgb(active_target)).into();
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-        let dark = cx.theme().background.l < 0.5;
-        let disc_fill: Hsla = if dark {
-            gpui::rgb(0x13161E).into()
-        } else {
-            cx.theme().popover
-        };
-        let well_fill: Hsla = if dark {
-            gpui::rgb(0x1B202B).into()
-        } else {
-            cx.theme().secondary
-        };
-        let hub_fill: Hsla = if dark {
-            gpui::rgb(0x10131A).into()
-        } else {
-            cx.theme().background
-        };
+        let theme_ring = cx.theme().ring;
+        let scrim_ink = cx
+            .try_global::<crate::ui::presets::Surfaces>()
+            .map(|s| Hsla::from(gpui::rgb(s.scrim.ink)))
+            .unwrap_or_else(gpui::black);
+        let palette = WheelPalette::from_colors(
+            cx.theme().background,
+            cx.theme().popover,
+            cx.theme().secondary,
+            fg,
+            cx.theme().border,
+            scrim_ink,
+        );
+        let active_accent = wheel_accent_color(active_target, theme_ring, palette.dark);
 
         let generation = state.generation;
         let group_name = state.group_name.clone();
@@ -389,40 +512,58 @@ impl Tty7App {
                     c.y + px(ORBIT_RADIUS * scale * sel_angle.sin()),
                 );
 
-                // Outer translucent wheel disc and soft bloom border.
-                paint_circle_fill(window, c, WHEEL_RADIUS * scale, disc_fill.opacity(0.95));
-                paint_circle_fill(window, sel_pos, 58. * scale, glow.opacity(0.05));
-                paint_circle_fill(window, sel_pos, 42. * scale, glow.opacity(0.09));
-                paint_arc_stroke(
+                // 1. Outer floating bezel disc and crisp bevel rim.
+                paint_circle_fill(
                     window,
                     c,
-                    (WHEEL_RADIUS - 2.) * scale,
-                    0.,
-                    TAU,
-                    4. * scale,
-                    glow.opacity(0.10),
-                    64,
+                    WHEEL_RADIUS * scale,
+                    palette.outer_fill.opacity(0.98),
                 );
-                paint_arc_stroke(
+                paint_circle_stroke(window, c, WHEEL_RADIUS * scale, 1.0, palette.outer_border);
+                paint_circle_stroke(
                     window,
                     c,
-                    (WHEEL_RADIUS - 1.) * scale,
-                    0.,
-                    TAU,
-                    1.5,
-                    glow.opacity(0.45),
-                    64,
+                    (WHEEL_RADIUS - 1.25) * scale,
+                    0.75,
+                    palette.bevel_highlight,
                 );
 
-                // Inner dashed orbital track.
+                // 2. Recessed orbital track channel.
+                paint_circle_fill(
+                    window,
+                    c,
+                    TRACK_OUTER_RADIUS * scale,
+                    palette.track_fill.opacity(0.98),
+                );
+                paint_circle_stroke(
+                    window,
+                    c,
+                    TRACK_OUTER_RADIUS * scale,
+                    1.0,
+                    palette.track_outer_border,
+                );
                 paint_dashed_circle(
                     window,
                     c,
                     ORBIT_RADIUS * scale,
                     36,
-                    0.55,
-                    1.1,
-                    muted.opacity(0.24),
+                    0.50,
+                    1.0,
+                    muted.opacity(if palette.dark { 0.20 } else { 0.24 }),
+                );
+
+                // Soft localized halo beneath the selected slot.
+                let halo_shadow = BoxShadow {
+                    color: active_accent.opacity(if palette.dark { 0.24 } else { 0.14 }),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(14. * scale),
+                    spread_radius: px(0.),
+                    inset: false,
+                };
+                window.paint_drop_shadows(
+                    circle_bounds(sel_pos, 18. * scale),
+                    Corners::all(px(18. * scale)),
+                    std::slice::from_ref(&halo_shadow),
                 );
 
                 // Unselected Shell slot dashed ring.
@@ -436,46 +577,31 @@ impl Tty7App {
                         window,
                         shell_pos,
                         NODE_RADIUS * scale,
-                        18,
-                        0.56,
-                        1.2,
-                        muted.opacity(0.48),
+                        16,
+                        0.54,
+                        1.1,
+                        muted.opacity(0.45),
                     );
                 }
 
-                // Selected node radial halo, outer bloom ring, and orbital side ticks.
-                paint_circle_fill(window, sel_pos, 35. * scale, glow.opacity(0.12));
-                paint_circle_fill(window, sel_pos, 29. * scale, glow.opacity(0.18));
-                paint_arc_stroke(
+                // Subtle selected node outer focus ring and orbital side ticks.
+                paint_circle_stroke(
                     window,
                     sel_pos,
-                    29. * scale,
-                    0.,
-                    TAU,
-                    1.2,
-                    glow.opacity(0.55),
-                    48,
+                    (NODE_RADIUS + 3.5) * scale,
+                    1.0,
+                    active_accent.opacity(if palette.dark { 0.42 } else { 0.34 }),
                 );
-                paint_arc_stroke(
-                    window,
-                    sel_pos,
-                    NODE_RADIUS * scale,
-                    0.,
-                    TAU,
-                    1.6,
-                    glow.opacity(0.95),
-                    48,
-                );
-                let tick_span = 0.24_f32;
-                let gap_span = 0.14_f32;
+                let tick_span = 0.20_f32;
+                let gap_span = 0.16_f32;
                 paint_arc_stroke(
                     window,
                     c,
                     ORBIT_RADIUS * scale,
                     sel_angle - tick_span - gap_span,
                     sel_angle - gap_span,
-                    2.0,
-                    glow.opacity(0.9),
+                    1.6,
+                    active_accent.opacity(0.75),
                     8,
                 );
                 paint_arc_stroke(
@@ -484,8 +610,8 @@ impl Tty7App {
                     ORBIT_RADIUS * scale,
                     sel_angle + gap_span,
                     sel_angle + tick_span + gap_span,
-                    2.0,
-                    glow.opacity(0.9),
+                    1.6,
+                    active_accent.opacity(0.75),
                     8,
                 );
 
@@ -498,41 +624,54 @@ impl Tty7App {
                     c.x + px((ORBIT_RADIUS - NODE_RADIUS) * scale * sel_angle.cos()),
                     c.y + px((ORBIT_RADIUS - NODE_RADIUS) * scale * sel_angle.sin()),
                 );
-                let mut spoke = gpui::PathBuilder::stroke(px(2.));
+                let mut spoke = gpui::PathBuilder::stroke(px(1.6));
                 spoke.move_to(spoke_start);
                 spoke.line_to(spoke_end);
                 if let Ok(built) = spoke.build() {
-                    window.paint_path(built, glow.opacity(0.90));
+                    window.paint_path(built, active_accent.opacity(0.78));
                 }
 
-                // Center hub disc, subtle bottom sheen, and directional highlight arc.
-                paint_circle_fill(window, c, HUB_RADIUS * scale, hub_fill.opacity(0.96));
-                let bottom_pill = Bounds::new(
-                    gpui::point(c.x - px(28. * scale), c.y + px(28. * scale)),
-                    gpui::size(px(56. * scale), px(14. * scale)),
-                );
-                window.paint_quad(
-                    gpui::fill(bottom_pill, glow.opacity(0.14))
-                        .corner_radii(gpui::Corners::all(px(7. * scale))),
-                );
-                paint_arc_stroke(
+                // 3. Inner moat step and elevated center hub.
+                paint_circle_stroke(
                     window,
                     c,
-                    HUB_RADIUS * scale,
+                    TRACK_INNER_RADIUS * scale,
+                    0.8,
+                    palette.track_inner_border,
+                );
+                let hub_shadow = drop_shadow(
+                    gpui::black().opacity(if palette.dark { 0.44 } else { 0.16 }),
+                    2. * scale,
+                    10. * scale,
                     0.,
-                    TAU,
-                    1.0,
-                    glow.opacity(0.28),
-                    48,
+                );
+                window.paint_drop_shadows(
+                    circle_bounds(c, HUB_RADIUS * scale),
+                    Corners::all(px(HUB_RADIUS * scale)),
+                    std::slice::from_ref(&hub_shadow),
+                );
+                paint_circle_fill(
+                    window,
+                    c,
+                    HUB_RADIUS * scale,
+                    palette.hub_fill.opacity(0.99),
+                );
+                paint_circle_stroke(window, c, HUB_RADIUS * scale, 1.0, palette.hub_border);
+                paint_circle_stroke(
+                    window,
+                    c,
+                    (HUB_RADIUS - 3.0) * scale,
+                    0.75,
+                    palette.hub_inner_ring,
                 );
                 paint_arc_stroke(
                     window,
                     c,
                     HUB_RADIUS * scale,
-                    sel_angle - 0.42,
-                    sel_angle + 0.42,
-                    3.0,
-                    glow.opacity(0.95),
+                    sel_angle - 0.38,
+                    sel_angle + 0.38,
+                    2.4,
+                    active_accent.opacity(0.90),
                     14,
                 );
             },
@@ -553,12 +692,12 @@ impl Tty7App {
                     .max_w(px(HUB_DIAMETER - 14.))
                     .items_center()
                     .justify_center()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .child(
                         div()
-                            .max_w(px(HUB_DIAMETER - 18.))
+                            .max_w(px(HUB_DIAMETER - 16.))
                             .truncate()
-                            .text_size(px(13.5))
+                            .text_size(px(12.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(fg)
                             .child(group_name),
@@ -567,14 +706,14 @@ impl Tty7App {
                         h_flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(5.))
-                            .child(div().size(px(6.)).rounded_full().bg(glow))
+                            .gap(px(4.))
+                            .child(div().size(px(5.)).rounded_full().bg(active_accent))
                             .child(
                                 div()
-                                    .max_w(px(HUB_DIAMETER - 26.))
+                                    .max_w(px(HUB_DIAMETER - 24.))
                                     .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(fg.opacity(0.9))
+                                    .text_size(px(10.5))
+                                    .text_color(fg.opacity(0.84))
                                     .child(active_label),
                             ),
                     ),
@@ -582,7 +721,7 @@ impl Tty7App {
 
         let nodes = WHEEL_ITEMS.iter().enumerate().map(|(idx, &target)| {
             let selected = idx == selected_idx;
-            let item_glow: Hsla = gpui::rgb(item_glow_rgb(target)).into();
+            let item_accent = wheel_accent_color(target, theme_ring, palette.dark);
             let angle = slot_angle(idx);
             let is_shell = matches!(target, AgentWheelTarget::Shell);
 
@@ -596,16 +735,36 @@ impl Tty7App {
                 .justify_center()
                 .cursor_pointer()
                 .bg(if selected {
-                    item_glow.opacity(0.18).blend(well_fill.opacity(0.85))
+                    palette
+                        .node_fill
+                        .blend(item_accent.opacity(if palette.dark { 0.20 } else { 0.14 }))
+                } else if is_shell {
+                    palette.node_fill.opacity(0.75)
                 } else {
-                    well_fill.opacity(0.90)
+                    palette.node_fill
                 })
                 .when(!is_shell || selected, |el| {
-                    el.border_1().border_color(if selected {
-                        item_glow.opacity(0.85)
-                    } else {
-                        fg.opacity(0.10)
-                    })
+                    el.border_1()
+                        .border_color(if selected {
+                            item_accent.opacity(if palette.dark { 0.85 } else { 0.78 })
+                        } else {
+                            palette.node_border
+                        })
+                        .shadow(if selected {
+                            vec![drop_shadow(
+                                gpui::black().opacity(if palette.dark { 0.36 } else { 0.12 }),
+                                2.,
+                                6.,
+                                0.,
+                            )]
+                        } else {
+                            vec![drop_shadow(
+                                gpui::black().opacity(if palette.dark { 0.26 } else { 0.08 }),
+                                1.,
+                                3.,
+                                0.,
+                            )]
+                        })
                 })
                 .on_hover(cx.listener(move |this, over: &bool, _window, cx| {
                     if *over {
@@ -617,7 +776,7 @@ impl Tty7App {
                     cx.stop_propagation();
                     this.launch_agent_wheel_item(idx, window, cx);
                 }))
-                .child(render_wheel_icon(target, selected, item_glow, fg, muted))
+                .child(render_wheel_icon(target, selected, item_accent, fg, muted))
                 .with_animation(
                     (
                         SharedString::from(format!("agent-wheel-node-{generation}")),
@@ -644,6 +803,17 @@ impl Tty7App {
             .id("agent-wheel-disc")
             .absolute()
             .rounded_full()
+            .shadow(if palette.dark {
+                vec![
+                    ring_shadow(fg.opacity(0.06), 0.5),
+                    drop_shadow(gpui::black().opacity(0.50), 10., 28., -4.),
+                ]
+            } else {
+                vec![
+                    ring_shadow(gpui::black().opacity(0.08), 0.5),
+                    drop_shadow(gpui::black().opacity(0.18), 8., 24., -4.),
+                ]
+            })
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(wheel_canvas)
             .child(hub_overlay)
@@ -668,7 +838,7 @@ impl Tty7App {
                 .track_focus(&focus_handle)
                 .absolute()
                 .inset_0()
-                .bg(cx.theme().background.opacity(0.18))
+                .bg(palette.scrim)
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -781,5 +951,119 @@ mod tests {
             gpui::point(px(300. + WHEEL_RADIUS), px(300. + WHEEL_RADIUS)),
             center
         ));
+    }
+
+    #[test]
+    fn wheel_geometry_is_compact_and_layers_do_not_overlap() {
+        assert!(WHEEL_SIZE <= 232.);
+        assert!(HUB_RADIUS < TRACK_INNER_RADIUS);
+        assert!(TRACK_INNER_RADIUS < ORBIT_RADIUS - NODE_RADIUS);
+        assert!(ORBIT_RADIUS + NODE_RADIUS < TRACK_OUTER_RADIUS);
+        assert!(TRACK_OUTER_RADIUS < WHEEL_RADIUS);
+        assert!(ORBIT_RADIUS > NODE_DIAMETER);
+    }
+
+    #[test]
+    fn wheel_palette_preserves_inner_outer_hierarchy_and_follows_theme() {
+        let make_palette = |bg_hex: u32, fg_hex: u32, dark: bool, bg_alpha: f32| {
+            let bg = Hsla::from(gpui::rgb(bg_hex)).alpha(bg_alpha);
+            let fg: Hsla = gpui::rgb(fg_hex).into();
+            let popover = if dark {
+                bg.alpha(1.0).blend(fg.opacity(0.06))
+            } else {
+                bg.alpha(1.0)
+            };
+            let secondary = bg.alpha(1.0).blend(fg.opacity(0.09));
+            let border = bg.alpha(1.0).blend(fg.opacity(0.16));
+            let scrim_ink = gpui::black();
+            WheelPalette::from_colors(bg, popover, secondary, fg, border, scrim_ink)
+        };
+
+        let dark_cases = [
+            ("Dark", 0x18181a, 0xf4f4f5, 1.0),
+            ("Gruvbox", 0x282828, 0xebdbb2, 1.0),
+            ("Nord", 0x2e3440, 0xd8dee9, 0.8),
+            ("PureBlack", 0x000000, 0xffffff, 1.0),
+        ];
+        let mut dark_palettes = Vec::new();
+        for (name, bg, fg, alpha) in dark_cases {
+            let p = make_palette(bg, fg, true, alpha);
+            assert!(p.dark, "{name} should resolve as dark");
+            assert!(
+                p.hub_fill.l > p.outer_fill.l && p.outer_fill.l > p.track_fill.l,
+                "{name}: expected hub ({}) > outer ({}) > track ({})",
+                p.hub_fill.l,
+                p.outer_fill.l,
+                p.track_fill.l
+            );
+            assert!(
+                p.node_fill.l > p.track_fill.l,
+                "{name}: expected node ({}) > track ({})",
+                p.node_fill.l,
+                p.track_fill.l
+            );
+            assert!(
+                (p.outer_fill.a - 1.0).abs() < 1e-4
+                    && (p.track_fill.a - 1.0).abs() < 1e-4
+                    && (p.hub_fill.a - 1.0).abs() < 1e-4,
+                "{name}: translucent window background should normalize to opaque wheel surfaces"
+            );
+            dark_palettes.push(p);
+        }
+
+        // Different theme hues (Gruvbox vs Nord) must produce distinct surfaces.
+        assert_ne!(dark_palettes[1].outer_fill, dark_palettes[2].outer_fill);
+        assert_ne!(dark_palettes[1].track_fill, dark_palettes[2].track_fill);
+        assert_ne!(dark_palettes[1].hub_fill, dark_palettes[2].hub_fill);
+
+        let light_cases = [
+            ("Light", 0xfcfcfb, 0x18181b, 1.0),
+            ("RosePineDawn", 0xfaf4ed, 0x575279, 0.85),
+            ("PureWhite", 0xffffff, 0x111111, 1.0),
+        ];
+        for (name, bg, fg, alpha) in light_cases {
+            let p = make_palette(bg, fg, false, alpha);
+            assert!(!p.dark, "{name} should resolve as light");
+            assert!(
+                p.hub_fill.l > p.outer_fill.l && p.outer_fill.l > p.track_fill.l,
+                "{name}: expected hub ({}) > outer ({}) > track ({})",
+                p.hub_fill.l,
+                p.outer_fill.l,
+                p.track_fill.l
+            );
+            assert!(
+                p.node_fill.l > p.track_fill.l,
+                "{name}: expected node ({}) > track ({})",
+                p.node_fill.l,
+                p.track_fill.l
+            );
+            assert!(
+                (p.outer_fill.a - 1.0).abs() < 1e-4
+                    && (p.track_fill.a - 1.0).abs() < 1e-4
+                    && (p.hub_fill.a - 1.0).abs() < 1e-4,
+                "{name}: translucent window background should normalize to opaque wheel surfaces"
+            );
+        }
+    }
+
+    #[test]
+    fn wheel_accent_adapts_shell_to_theme_and_deepens_bright_hues_on_light() {
+        let theme_ring: Hsla = gpui::rgb(0x2563EB).into();
+        let shell_dark = wheel_accent_color(AgentWheelTarget::Shell, theme_ring.alpha(0.7), true);
+        let shell_light = wheel_accent_color(AgentWheelTarget::Shell, theme_ring.alpha(0.7), false);
+        assert_eq!(shell_dark, theme_ring.alpha(1.0));
+        assert_eq!(shell_light, theme_ring.alpha(1.0));
+
+        for target in WHEEL_ITEMS {
+            if matches!(target, AgentWheelTarget::Agent(_)) {
+                let c = wheel_accent_color(target, theme_ring, false);
+                assert!(
+                    c.l <= 0.48,
+                    "light-theme accent for {:?} should stay <= 0.48, got {}",
+                    target,
+                    c.l
+                );
+            }
+        }
     }
 }
