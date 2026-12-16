@@ -10,6 +10,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 
 ## 已完成
 
+- 2026-12-16 将本地 `main`（`129f82e2`）合入 `feat/one`（合并前 `47d86071`），自动合并无文本冲突。接入 Markdown 大文件预览与选中复制、跨目录相对文件链接查找、Antigravity 启动 Session ID 捕获、Tab 补全与 Shell 别名／函数、Zsh 多行历史、环境变量命令高亮、更新检查认证、移动网关及托盘修复。当前分支独有改动涉及的 84 个文件保持不变，保留侧边栏、Agent 轮盘、Mission Control、氛围、审查与交接、OSC 7501、Command Code／MiniMax 能力；共同修改的 6 个文件完成编译与相关回归。备份分支为 `backup/feat-one-before-main-20261216-1425`。core 1899 项、GUI 相关 1491 项、更新检查 34 项测试全部通过；core 另有 4 项忽略。格式、主机文件访问边界与 GUI／server／CLI 测试代码编译检查通过，真实桌面和 SSH 联调仍待验收。
+
 - 2026-12-15 18:16 缩小侧边栏分组新建标签页弹出的 Agent 轮盘尺寸并重构同心内外层层次与主题色彩适配：在 `src/ui/agent_wheel.rs` 将整体尺寸从 `280px` 收缩至 `224px`（外环 `103px`、轨道半径 `76px`、节点 `38px`、内护城河 `49px`、中心轮毂 `86px`、图标 `17px`/`16px`），替换原硬编码深色底色与全周霓虹光圈为基于当前主题色板的 `WheelPalette`（按深浅主题统一维持中心轮毂 > 外环边框 > 内凹轨道槽的三层明暗递进、SDF 清晰描边、高斯局部柔光与柔和阴影，并通过 `wheel_accent_color` 让 Shell 跟随主题 `ring` 强调色、浅色主题下适当加深亮色品牌强调色），同步在 `agent_wheel.rs` 补齐几何非重叠、深浅/多主题色阶递进及强调色适配 3 项单元测试。`cargo fmt --check`、`cargo test --bin tty7-app --offline -- ui::agent_wheel::`（6 passed／0 failed，沙箱外）、`sidebar_group_add_opens_agent_wheel_and_rotates_selection`、`agent_wheel_auto_closes_when_pointer_leaves_wheel`、`sidebar_pulse_avatar_glow_matches_wheel_and_falls_back_to_antigravity`（各 1 passed／0 failed，沙箱外）及 `git diff --check` 全部通过；真实桌面深浅各主题下的轮盘尺寸与视觉层次待实机验收。
 
 - 2026-12-15 09:36 Apple Silicon DMG 本地构建（HEAD `deb79e98`，工作区含未提交的雷雨夜分叉闪电改动 `src/ui/atmosphere/scenes/rain.rs`）：`cargo build --release --locked --target aarch64-apple-darwin`（5m30s，仅既有 `download_file` 未使用警告）与 updater（7.90s）构建通过。产物位于 `dist/local-20261215-build-0930/`，DMG 39156226 bytes、SHA-256 `d4d82a69027d7e40d8db6a751b0c75403c62fb15ddd497816e0b3ceefd216855`，ZIP 34211188 bytes、SHA-256 `5d5d802f4dd6a37b55c722f5d7126af2e72d086f16a73c24a1e25760879293f3`；镜像 CRC VALID、只读挂载含 `tty7.app` 与 `Applications` 入口、版本 26.10.0、ad-hoc 严格签名、三个 thin arm64 可执行文件与 release UUID 逐一一致（`490574B3-72F2-36EE-852D-909977FC8082`、`46F2ABCF-62BD-3903-AAEC-CE406455354A`、`0EEDA1F0-227C-376B-9855-63DEC73B184A`）、ZIP 完整性均通过。旧产物目录全部保留。未公证，仅供本机测试，真实桌面与 Agent／SSH 联调待验收。
@@ -182,6 +184,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 - 无。此前在 HEAD `0fb1808e` 隔离副本复现的两项 core 测试失败已修复，当前全量测试通过；真实 Agent 与 SSH 验收仍列于「进行中」。
 
 ## 最近验证
+
+- 2026-12-16 合并 `main` `129f82e2`：`cargo fmt --check`、`cargo check -p tty7 -p tty7-server -p tty7-cli --tests --locked`、`bash .github/scripts/check-host-boundary.sh`（161 个文件）、`git diff --cached --check` 通过。`cargo test -p tty7-core --lib --locked --offline -- --quiet`（1899 passed／4 ignored）；`cargo test -p tty7 --bin tty7-app --locked --offline -- terminal:: ui::code_editor:: ui::agent_wheel:: ui::atmosphere:: ui::tab_sidebar:: ui::tab_strip:: ui::session_overview:: ui::handoff_prompt:: ui::review_prompt:: ui::review_issues:: ui::relay_preview:: ui::context_watermark:: ui::settings:: ui::i18n:: --quiet`（1491 passed）；`core::update::`（34 passed），均无失败。仅有既有链接器 unwind 与依赖未来兼容性警告；离线检查首次因缺少上游托盘依赖缓存停止，下载锁文件指定版本后完成检查。
 
 - 2026-12-15 09:36 DMG 打包验证（含分叉闪电）。`hdiutil verify` CRC VALID，`unzip -t` 无错误；只读挂载后确认 `tty7.app`、`Applications` 指向 `/Applications`、`CFBundleShortVersionString=26.10.0`、`codesign --verify --deep --strict` 通过；`tty7-app`／`tty7`／`tty7-updater` 均为 thin arm64 且 UUID 与 release 产物一致。ad-hoc 签名、未公证，未启动真实桌面。
 - 2026-12-15 09:27 雷雨夜分叉闪电改动验证：`cargo fmt --check`、`cargo check -p tty7 --tests --offline` 与 `git diff --check` 通过；沙箱外 `cargo test --bin tty7-app --offline -- ui::atmosphere::` 通过 9 项（0 failed，含新增与更新的 `rain::tests` 3 项，保留既有链接器 unwind 与依赖未来兼容性提示）。未启动真实桌面验收闪电视觉效果。

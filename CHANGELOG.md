@@ -62,12 +62,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The CLI resize e2e no longer fails on a correct capture** —
+- **The update check no longer fails on a shared rate limit** - Checking for
+  updates asked GitHub anonymously, and GitHub allows 60 anonymous requests an
+  hour per IP address, shared by every machine and tool behind one router.
+  Once anything else on the network spent them, Settings showed "GitHub API
+  rate limit exceeded" and no update arrived. The check now signs in with the
+  same token the GitHub panel uses (`GH_TOKEN`, `GITHUB_TOKEN`, then
+  `gh auth token`), which carries the user's own 5,000-an-hour quota. Without
+  a token, or with one GitHub rejects, it asks anonymously as before. The
+  token goes only to `api.github.com`, never to the release-asset download.
+
+- **Clicking a path an agent printed from another folder opens it** - A
+  relative path was only looked up under the pane's directory and its
+  repository, so a coding agent started in one repository and working in the
+  one beside it printed paths that a Ctrl/Cmd-click answered with "nothing by
+  that name". A click that misses both now searches the folders above the
+  pane's directory, the pane's directory and repository (for a file whose path
+  ends in what was printed), and the folders beside the repository, and opens
+  the first match. The folder it was found under becomes an extra root for that
+  pane, so the agent's later paths underline without a search.
+
+- **Phone access works with the Linux tarball** — When `tty7-server` cannot
+  find `tty7-gateway` beside it or on PATH, it now starts the bundled
+  `tty7-app --mobile-gateway` so you can turn on Allow phone access (#1354).
+
+- **The CLI resize e2e no longer fails on a correct capture** -
   `capture_still_answers_after_a_resize` now allows for the mode restore that
   the default `capture` form puts ahead of the newest segment. When the shell
   repainted after a resize, that restore (`?1004h` from ConPTY, `?2004h` from
   bash) failed the test on a correct capture and turned CI red on `main` at
   random (#1330).
+
+- **Long Markdown files preview without freezing the window** — With the
+  editor's Markdown preview on, opening a long notes file (hundreds of KB)
+  froze tty7: the preview laid out the whole document on every repaint, and
+  the window repaints whenever a terminal prints. It now draws only the part
+  on screen and takes the text only when it changes (#1328).
+
+- **Markdown preview text can be selected and copied** — The editor's rendered
+  Markdown ignored the mouse, so nothing you were reading could be copied out.
+  Drag to select, ⌘C / Ctrl+C to copy and ⌘A / Ctrl+A to select all now work
+  there, as they already did in the GitHub panel.
 
 - **The mobile keyboard key puts the keyboard away** — On the phone app, a
   second tap on the keyboard key now closes the keyboard whether it was opened
