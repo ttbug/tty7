@@ -25,11 +25,9 @@ pub(super) fn preview_input(
     window: &mut Window,
     cx: &mut Context<Tty7App>,
 ) -> Entity<InputState> {
-    let rows = ((window.viewport_size().height.as_f32() - 220.) / 24.).clamp(4., 16.) as usize;
     cx.new(|cx| {
         InputState::new(window, cx)
             .multi_line(true)
-            .rows(rows)
             .soft_wrap(true)
             .default_value(markdown)
     })
@@ -128,19 +126,36 @@ impl Tty7App {
             L10nKey::ReviewDialogConfirm
         };
         let rungs = dialog::popover_rungs(cx);
-        let card = dialog::card("relay-preview", title, 680., cx)
+        let card = dialog::card("relay-preview", title, 780., cx)
             .max_w(gpui::relative(0.94))
+            .h(gpui::relative(0.75))
+            .max_h(gpui::relative(0.85))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(dialog::header(title, cx))
             .child(
                 dialog::body()
+                    .flex_1()
+                    .min_h_0()
                     .child(
                         div()
+                            .flex_none()
                             .text_size(px(12.))
                             .text_color(cx.theme().muted_foreground)
                             .child(preview.summary.clone()),
                     )
-                    .child(Input::new(&preview.input)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .debug_selector(|| "relay-preview-editor".into())
+                            .child(
+                                Input::new(&preview.input)
+                                    .h_full()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(cx.theme().mono_font_size),
+                            ),
+                    ),
             )
             .child(
                 dialog::footer(cx)
@@ -280,5 +295,59 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(launched.get());
+    }
+
+    #[gpui::test]
+    fn preview_editor_fills_dialog_height_beyond_single_line(cx: &mut gpui::TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        let markdown = (1..=40)
+            .map(|i| format!("line {i}: context preview body"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let viewport = app.update_in(&mut vcx, |app, window, cx| {
+            let input = preview_input(markdown, window, cx);
+            let draft = RelayPreview {
+                host: tty7_core::host::local::LocalHost::new(),
+                path: PathBuf::from("/tmp/relay-preview-layout-test.md"),
+                summary: "Test summary".into(),
+                handoff: None,
+                launch: Box::new(|_, _, _| {}),
+                input,
+            };
+            app.show_relay_preview(draft, window, cx);
+            window.viewport_size()
+        });
+        vcx.run_until_parked();
+
+        let editor = vcx
+            .debug_bounds("relay-preview-editor")
+            .expect("relay-preview-editor bounds");
+        let confirm = vcx
+            .debug_bounds("relay-preview-confirm")
+            .expect("relay-preview-confirm bounds");
+
+        assert!(
+            editor.size.height > px(200.),
+            "expected multi-line editor height > 200px, got {:?}",
+            editor.size.height
+        );
+        assert!(
+            editor.size.height < viewport.height,
+            "expected editor height {:?} < viewport height {:?}",
+            editor.size.height,
+            viewport.height
+        );
+        assert!(
+            editor.bottom() <= confirm.top(),
+            "expected editor bottom {:?} <= confirm top {:?}",
+            editor.bottom(),
+            confirm.top()
+        );
+        assert!(
+            confirm.bottom() <= viewport.height,
+            "expected confirm bottom {:?} <= viewport height {:?}",
+            confirm.bottom(),
+            viewport.height
+        );
     }
 }
