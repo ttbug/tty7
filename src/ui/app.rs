@@ -7801,7 +7801,7 @@ impl Tty7App {
         cx.notify();
     }
 
-    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((handle, _)) = self.settings_window {
             if handle
                 .update(cx, |_, window, _| window.activate_window())

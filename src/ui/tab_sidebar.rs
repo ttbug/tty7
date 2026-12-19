@@ -3334,6 +3334,7 @@ impl Tty7App {
                 tab.agent_status(cx) == Some(crate::core::cli_agent::AgentStatus::Working)
             })
             .count();
+        let settings_open = self.has_settings() || self.settings_window.is_some();
         let workspace_footer = h_flex()
             .w(px(width - 1.))
             .flex_shrink_0()
@@ -3344,10 +3345,17 @@ impl Tty7App {
             .px(px(RAIL_INSET))
             .border_t_1()
             .border_color(cx.theme().sidebar_border)
-            .child(div().flex_1().min_w_0().child(self.workspace_head(cx)))
+            .child(
+                div()
+                    .debug_selector(|| "sidebar-workspace-head".into())
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.workspace_head(cx)),
+            )
             .when(running_count > 0, |footer| {
                 footer.child(
                     h_flex()
+                        .debug_selector(|| "sidebar-running-count".into())
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(5.))
@@ -3360,7 +3368,33 @@ impl Tty7App {
                             &[("n", &running_count.to_string())],
                         )),
                 )
-            });
+            })
+            .child(
+                div()
+                    .debug_selector(|| "sidebar-settings".into())
+                    .occlude()
+                    .flex_shrink_0()
+                    .child(
+                        crate::ui::tab_strip::chrome_tile_sized(
+                            Button::new("sidebar-settings").icon(Icon::new(IconName::Settings)),
+                            28.,
+                            crate::ui::tab_strip::RAIL_TILE_GLYPH,
+                            settings_open,
+                            cx,
+                        )
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .accessible_label(t(L10nKey::SettingsWindowTitle))
+                        .tooltip_element(crate::ui::tab_strip::chord_tooltip(
+                            t(L10nKey::SettingsWindowTitle),
+                            "OpenSettings",
+                            cx,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_settings(window, cx);
+                        })),
+                    ),
+            );
 
         let container: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
         // Read while there is still a `cx` to read it from: the drag handler
@@ -6165,6 +6199,81 @@ mod fold_tests {
         assert!(
             !app.read_with(&vcx, |app, cx| app.diff_explorer_active(cx)),
             "clicking Files & Diff a second time closes the three-pane workspace"
+        );
+    }
+
+    #[gpui::test]
+    fn sidebar_footer_settings_button_sits_right_of_workspace_and_opens_settings(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::AssetSource as _;
+        use gpui_component::IconNamed as _;
+
+        assert!(
+            crate::ui::assets::Assets
+                .load(IconName::Settings.path().as_ref())
+                .expect("settings icon asset lookup succeeds")
+                .is_some(),
+            "settings button icon must resolve from bundled assets"
+        );
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        vcx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+        for width in [248., MIN_SIDEBAR_WIDTH] {
+            app.update(&mut vcx, |app, cx| {
+                app.sidebar_width.set(width);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            let workspace = vcx
+                .debug_bounds("sidebar-workspace-head")
+                .expect("workspace button is laid out in the sidebar footer");
+            let settings = vcx
+                .debug_bounds("sidebar-settings")
+                .expect("settings button is laid out in the sidebar footer");
+            assert!(
+                workspace.right() <= settings.left(),
+                "settings button sits to the right of workspace at width {width}: {workspace:?} vs {settings:?}"
+            );
+            assert!(
+                (workspace.center().y - settings.center().y).abs() <= px(1.),
+                "settings button aligns vertically with workspace at width {width}: {workspace:?} vs {settings:?}"
+            );
+            assert_eq!(settings.size.width, px(28.));
+            assert_eq!(settings.size.height, px(28.));
+        }
+
+        let settings = vcx
+            .debug_bounds("sidebar-settings")
+            .expect("settings button is clickable");
+        vcx.simulate_mouse_down(settings.center(), MouseButton::Left, Default::default());
+        vcx.simulate_mouse_up(settings.center(), MouseButton::Left, Default::default());
+        vcx.run_until_parked();
+
+        assert!(
+            app.read_with(&vcx, |app, _| app.has_settings()),
+            "clicking the sidebar footer settings button opens settings"
+        );
+
+        // In tests settings renders as a full-window overlay; close it and
+        // verify clicking the footer button opens it cleanly again.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_settings(window, cx));
+        });
+        vcx.run_until_parked();
+        assert!(!app.read_with(&vcx, |app, _| app.has_settings()));
+
+        let settings = vcx
+            .debug_bounds("sidebar-settings")
+            .expect("settings button is visible again after closing settings");
+        vcx.simulate_mouse_down(settings.center(), MouseButton::Left, Default::default());
+        vcx.simulate_mouse_up(settings.center(), MouseButton::Left, Default::default());
+        vcx.run_until_parked();
+        assert!(
+            app.read_with(&vcx, |app, _| app.has_settings()),
+            "clicking the sidebar footer settings button reopens settings"
         );
     }
 
