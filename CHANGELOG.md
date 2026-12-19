@@ -60,7 +60,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   phone app's agent status. It is absent when nothing is asked, so existing
   readers see no change.
 
+### Changed
+
+- **After a reconnect, the tab on screen comes back first** — Reconnecting to
+  a machine replays every pane's history over the one link, and every pane
+  used to ask at once, so the pane you were looking at got a thirtieth of the
+  link and finished with all the others. Now each window's tab on screen is
+  relinked first and has the link to itself until its replay is through; the
+  other tabs follow, most recently used first. Switching to another tab while
+  that is under way brings that tab forward too.
+
+- **SSH links are compressed unless a host says otherwise** — A host whose
+  profile leaves compression blank now asks for `zlib@openssh.com` ahead of
+  `none` (OpenSSH's own default is off). Reconnecting to a machine replays
+  every pane's history, which is mostly spinner and status-line redraws and
+  compresses about twentyfold, so on a slow or relayed path the panes come
+  back in seconds rather than minutes. A server without zlib still connects;
+  a host can opt out with `Compression no` in ssh config or `none` in its
+  profile, and jump hosts, which only carry the next hop's encrypted stream,
+  are left uncompressed.
+
 ### Fixed
+
+- **Ctrl+Shift+C copies in Claude Code's fullscreen mode on Linux and
+  Windows** — Off macOS, tty7's Copy is Ctrl+Shift+C, and with nothing
+  selected it kept the chord, so a full-screen program that keeps its own
+  selection and binds copy to the same chord, like Claude Code's fullscreen
+  renderer, never saw it. When the program has turned on the kitty keyboard
+  protocol and nothing is selected in tty7, Ctrl+Shift+C now reaches it.
+  Without the protocol, and at a prompt tty7's editor owns, Copy keeps the
+  chord as before, since there it could only arrive as Ctrl+C (#1378).
+
+- **⌘C copies in Claude Code's fullscreen mode** — A full-screen program
+  that keeps its own selection, like Claude Code's fullscreen renderer, binds
+  copy to ⌘C, but tty7 never told it Cmd was held, so with nothing selected
+  in tty7 the key did nothing. When the program has turned on the kitty
+  keyboard protocol, ⌘C with nothing selected now reaches it as Super+C, the
+  way kitty, Ghostty and WezTerm send it. Copying a tty7 selection is
+  unchanged, and no other ⌘ shortcut changes (#1376).
 
 - **The update check no longer fails on a shared rate limit** - Checking for
   updates asked GitHub anonymously, and GitHub allows 60 anonymous requests an
