@@ -55,7 +55,6 @@ const ROW_HEIGHT: f32 = 30.;
 
 const SESSION_ROW_HEIGHT: f32 = 54.;
 const FILES_ROW_HEIGHT: f32 = 26.;
-const BRANCH_CHROME: f32 = 23.;
 
 /// The spacing between project cards.
 const GROUP_GAP: f32 = 10.;
@@ -727,7 +726,7 @@ mod row_metrics {
             - 2. * GAP
     }
 
-    /// What a group header can spend on its name and the branch beside it.
+    /// What a group header can spend on its name.
     /// The folder, the chevron and trailing action buttons come off at the call
     /// site.
     pub(super) const fn header_budget(width: f32) -> f32 {
@@ -744,20 +743,6 @@ const HEADER_NAME_FLOOR: f32 = 40.;
 /// below this it is an ellipsis and a slash, which names no directory.
 const ROW_TITLE_FLOOR: f32 = 48.;
 const ROW_CWD_FLOOR: f32 = 24.;
-
-/// How a group header divides its line between the heading and the branch its
-/// rows share. The branch takes what it wants up to half the line, and the
-/// heading keeps the rest — so a long branch can no longer crush the name
-/// (flex used to hand the overflow to them in proportion to what each asked
-/// for, which gave the longer string the smaller cut), and a long group name
-/// cannot crush the branch in return. `git_want` is `None` for a header with
-/// no shared branch on it, which then owns the whole line.
-fn header_name_avail(avail: f32, git_want: Option<f32>) -> f32 {
-    match git_want {
-        Some(want) => (avail - want.min(avail * 0.5)).max(HEADER_NAME_FLOOR),
-        None => avail,
-    }
-}
 
 pub(crate) fn agent_task_summary(
     view: &crate::ui::machine_mirror::TabView,
@@ -812,7 +797,8 @@ fn counts_width(
     w
 }
 
-/// The branch a whole group shares, lifted off its rows and onto its header.
+/// Git status shared by every row in a group, used to suppress redundant
+/// per-row branch lines and drive the group's `Files` / `Files & Diff` row.
 struct SharedGit {
     status: crate::terminal::git_status::GitStatus,
 }
@@ -2465,15 +2451,7 @@ impl Tty7App {
                     - 2. * row_metrics::GAP
                     - actions_w)
                     .max(HEADER_NAME_FLOOR);
-                let branch_gap = measure_text(&ts, &meta_font, header_size, "  ");
-                let git_want = shared_git.as_ref().map(|shared| {
-                    branch_gap
-                        + BRANCH_CHROME
-                        + measure_text(&ts, &meta_font, header_size, &shared.status.branch)
-                });
-                let name_avail = header_name_avail(avail, git_want);
-                let label = elide_label(&ts, &header_font, header_name_size, &name, name_avail);
-                let name_w = measure_text(&ts, &header_font, header_name_size, &label);
+                let label = elide_label(&ts, &header_font, header_name_size, &name, avail);
                 let hover_group = SharedString::from(format!("sidebar-group-{group_ix}"));
                 let header_fill = if active_group {
                     cx.theme().accent.opacity(0.06)
@@ -2753,42 +2731,6 @@ impl Tty7App {
                             })
                             .into_any_element(),
                     })
-                    .when_some(shared_git.as_ref(), |bar, shared| {
-                        let branch_avail = (avail - name_w - branch_gap - BRANCH_CHROME).max(0.);
-                        let branch = elide_end_clusters(
-                            &ts,
-                            &meta_font,
-                            header_size,
-                            &shared.status.branch,
-                            branch_avail,
-                        );
-                        let branch_ink = crate::ui::presets::resting_ink(
-                            cx.theme().danger,
-                            cx.theme().foreground,
-                            rail_fill.blend(card_bg).blend(header_fill),
-                        );
-                        let line = h_flex()
-                            .id(("sidebar-group-git", group_ix))
-                            .flex_shrink(1.)
-                            .min_w_0()
-                            .items_center()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(5.))
-                            .bg(branch_ink.opacity(0.14))
-                            .gap(px(3.))
-                            .text_size(px(10.5))
-                            .text_color(branch_ink)
-                            .child(
-                                gpui::svg()
-                                    .path("icons/git-branch.svg")
-                                    .flex_shrink_0()
-                                    .size(px(9.5))
-                                    .text_color(branch_ink),
-                            )
-                            .child(div().min_w_0().truncate().child(branch));
-                        bar.child(line)
-                    })
                     .child(trailing_actions);
                 let app = cx.entity().downgrade();
                 match (pinned_id, auto_key_here.clone()) {
@@ -2820,10 +2762,16 @@ impl Tty7App {
                 let status = &shared_git.as_ref().expect("checked").status;
                 let has_diff = status.added > 0 || status.removed > 0;
                 let label = if has_diff { "Files & Diff" } else { "Files" };
+                let explorer_selected = group_git_click
+                    .as_ref()
+                    .is_some_and(|(_, host, cwd)| self.diff_explorer_matches(*host, cwd, cx));
                 let tree_left =
                     row_metrics::ROW_INSET + 1. + row_metrics::ROW_PAD + row_metrics::TREE_X + 0.5;
                 h_flex()
                     .id(("sidebar-group-files", group_ix))
+                    .when(cfg!(test), |row| {
+                        row.debug_selector(move || format!("sidebar-group-files-{group_ix}"))
+                    })
                     .relative()
                     .flex_shrink_0()
                     .w_full()
@@ -2835,27 +2783,36 @@ impl Tty7App {
                     .border_b_1()
                     .border_color(divider.opacity(0.35))
                     .text_size(px(11.))
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(if explorer_selected {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .when(explorer_selected, |row| {
+                        row.bg(cx.theme().sidebar_accent)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
                     .font_features(tabular())
                     .when_some(group_git_click.clone(), |row, (ix, host, cwd)| {
                         row.cursor_pointer()
-                            .hover(|s| {
-                                s.bg(cx.theme().foreground.opacity(0.035))
-                                    .text_color(cx.theme().foreground)
+                            .when(!explorer_selected, |r| {
+                                r.hover(|s| {
+                                    s.bg(cx.theme().foreground.opacity(0.035))
+                                        .text_color(cx.theme().foreground)
+                                })
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
                                     this.activate(ix, window, cx);
-                                    if has_diff {
-                                        this.toggle_diff_overlay(host, cwd.clone(), window, cx);
-                                    } else {
-                                        this.set_right_panel_tab(
-                                            crate::core::config::RightPanelTab::Files,
-                                            cx,
-                                        );
-                                    }
+                                    this.toggle_files_diff_workspace(
+                                        host,
+                                        cwd.clone(),
+                                        has_diff,
+                                        window,
+                                        cx,
+                                    );
                                 }),
                             )
                     })
@@ -6074,6 +6031,143 @@ mod fold_tests {
         }
     }
 
+    #[gpui::test]
+    fn group_header_omits_git_branch_pill_and_keeps_full_name_width(cx: &mut TestAppContext) {
+        use crate::terminal::git_status::{GitStatusCache, RepoSnapshot};
+        use crate::ui::host_ops::HostId;
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        vcx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        app.update(&mut vcx, |app, cx| {
+            let kept = label(app, "a-project-with-a-very-long-name", cx);
+            for i in 0..2 {
+                app.set_tab_group(i, Some(kept), cx);
+            }
+            app.sidebar_width.set(248.);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let plain_name = vcx
+            .debug_bounds("sidebar-group-name-0")
+            .expect("group name without git");
+
+        app.update(&mut vcx, |app, cx| {
+            for i in 0..2 {
+                plant_repo(app, i, "/w/long-project", "/w/long-project", cx);
+            }
+            cx.update_global::<GitStatusCache, _>(|cache, _| {
+                cache.finish_probe(
+                    HostId::LOCAL,
+                    Path::new("/w/long-project"),
+                    Some(RepoSnapshot {
+                        root: PathBuf::from("/w/long-project"),
+                        home: PathBuf::from("/w/long-project"),
+                        branch: "feature/very-long-branch-name-that-used-to-shrink-header".into(),
+                        counts: Some((3, 1)),
+                    }),
+                );
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let git_name = vcx
+            .debug_bounds("sidebar-group-name-0")
+            .expect("group name with git");
+        let add_btn = vcx
+            .debug_bounds("sidebar-group-add-0")
+            .expect("trailing add button");
+        let pin_btn = vcx
+            .debug_bounds("sidebar-group-pin-mark")
+            .expect("trailing pin button");
+        assert!(
+            vcx.debug_bounds("sidebar-group-files-0").is_some(),
+            "shared git still renders the Files & Diff row"
+        );
+        assert!(
+            (git_name.size.width - plain_name.size.width).abs() < px(0.5),
+            "project name keeps full header width without reserving space for a branch pill: {:?} vs {:?}",
+            git_name.size.width,
+            plain_name.size.width
+        );
+        assert!(
+            git_name.right() <= add_btn.left(),
+            "project name does not overlap trailing actions"
+        );
+        assert!(add_btn.right() <= pin_btn.left());
+        for i in 0..2 {
+            let row = app.update(&mut vcx, |app, _| app.sidebar_slots.borrow()[i]);
+            assert_eq!(
+                row.size.height,
+                px(SESSION_ROW_HEIGHT - 2.),
+                "shared git still suppresses per-row branch lines"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_sidebar_files_and_diff_opens_and_toggles_three_pane_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::terminal::git_status::{GitStatusCache, RepoSnapshot};
+        use crate::ui::host_ops::HostId;
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        vcx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        app.update(&mut vcx, |app, cx| {
+            let kept = label(app, "three-pane", cx);
+            for i in 0..2 {
+                app.set_tab_group(i, Some(kept), cx);
+                plant_repo(app, i, "/w/three-pane", "/w/three-pane", cx);
+            }
+            app.sidebar_width.set(248.);
+            cx.update_global::<GitStatusCache, _>(|cache, _| {
+                cache.finish_probe(
+                    HostId::LOCAL,
+                    Path::new("/w/three-pane"),
+                    Some(RepoSnapshot {
+                        root: PathBuf::from("/w/three-pane"),
+                        home: PathBuf::from("/w/three-pane"),
+                        branch: "main".into(),
+                        counts: Some((5, 2)),
+                    }),
+                );
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let files_row = vcx
+            .debug_bounds("sidebar-group-files-0")
+            .expect("Files & Diff row is laid out");
+        vcx.simulate_mouse_down(files_row.center(), MouseButton::Left, Default::default());
+        vcx.simulate_mouse_up(files_row.center(), MouseButton::Left, Default::default());
+        vcx.run_until_parked();
+
+        assert!(
+            app.read_with(&vcx, |app, cx| app.diff_explorer_active(cx)),
+            "clicking Files & Diff opens the three-pane workspace"
+        );
+        let middle = vcx
+            .debug_bounds("diff-explorer-middle")
+            .expect("middle navigator renders beside the left sidebar");
+        let right = vcx
+            .debug_bounds("diff-explorer-right")
+            .expect("right diff pane renders beside the middle navigator");
+        assert!(files_row.right() <= middle.left() + px(2.));
+        assert!(middle.right() <= right.left() + px(1.));
+
+        // Clicking Files & Diff again closes the three-pane workspace.
+        vcx.simulate_mouse_down(files_row.center(), MouseButton::Left, Default::default());
+        vcx.simulate_mouse_up(files_row.center(), MouseButton::Left, Default::default());
+        vcx.run_until_parked();
+
+        assert!(
+            !app.read_with(&vcx, |app, cx| app.diff_explorer_active(cx)),
+            "clicking Files & Diff a second time closes the three-pane workspace"
+        );
+    }
+
     /// Put tab `i` in a directory and tell the cache that directory is in the
     /// repo `root`, whose home is `home` — the same as `root` unless the
     /// checkout is a linked worktree. Both halves are needed: the sidebar
@@ -8286,30 +8380,6 @@ mod tests {
         // A search hides the second; it keeps its place.
         let shown = [ids[0], ids[2], ids[3]];
         assert_eq!(reordered_pinned(&ids, &shown, 2, 0), Some(vec![3, 0, 1, 2]));
-    }
-
-    /// A header with a long branch on it used to leave the heading as `DEL…`
-    /// while the branch kept thirty characters. The name is the group; the
-    /// branch is what it happens to be sitting on, and it may take at most
-    /// half the line before the heading starts paying for it.
-    #[test]
-    fn a_long_branch_takes_half_the_header_and_no_more() {
-        let avail = 200.;
-        assert_eq!(header_name_avail(avail, Some(400.)), 100.);
-        assert_eq!(header_name_avail(avail, Some(100.)), 100.);
-    }
-
-    #[test]
-    fn a_short_branch_leaves_the_heading_the_rest_of_the_header() {
-        assert_eq!(header_name_avail(200., Some(40.)), 160.);
-        assert_eq!(header_name_avail(200., None), 200.);
-    }
-
-    /// Even a header narrow enough that the branch's half swallows the line
-    /// keeps a readable stub of the name, rather than eliding it away.
-    #[test]
-    fn the_heading_keeps_a_floor_on_a_narrow_sidebar() {
-        assert_eq!(header_name_avail(60., Some(400.)), HEADER_NAME_FLOOR);
     }
 
     #[test]

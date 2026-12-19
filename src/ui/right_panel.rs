@@ -2077,7 +2077,11 @@ impl Tty7App {
         .detach();
     }
 
-    fn render_panel_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_files_browser_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let remote = self.remote_files_pane(window, cx);
         let host = remote.as_ref().map(|(_, host)| host.clone());
         if self.sftp_sync_pane(remote.map(|(id, _)| id), window, cx) {
@@ -2088,7 +2092,6 @@ impl Tty7App {
             self.file_search
                 .update(cx, |input, cx| input.focus(window, cx));
         }
-        let title = self.panel_title(t(L10nKey::PanelFilesTitle), None, None, window, cx);
         // One field for names and text alike. The switches only shape the
         // text search; names are always matched loosely. The dotfiles eye and
         // Refresh ride at the end of the same row: given to the heading
@@ -2107,12 +2110,28 @@ impl Tty7App {
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(title)
             // The well and the tree are two blocks, not a field glued to its
             // list: a pause between them, the same 10px the Changes tab keeps
             // between its pinned parts.
             .child(div().flex_none().pb(px(FILES_SEARCH_GAP)).child(search))
             .child(rows)
+            .into_any_element()
+    }
+
+    fn render_panel_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let remote = self.remote_files_pane(window, cx);
+        let host = remote.as_ref().map(|(_, host)| host.clone());
+        if self.sftp_sync_pane(remote.map(|(id, _)| id), window, cx) {
+            return self.render_panel_sftp(host.unwrap_or_default(), window, cx);
+        }
+
+        let title = self.panel_title(t(L10nKey::PanelFilesTitle), None, None, window, cx);
+        let body = self.render_files_browser_body(window, cx);
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(title)
+            .child(body)
             .into_any_element()
     }
 

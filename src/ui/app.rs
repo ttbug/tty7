@@ -1186,6 +1186,8 @@ pub struct Tty7App {
     last_settings_location: (SettingsSection, gpui::Point<gpui::Pixels>),
     pub(crate) right_panel_width: Rc<Cell<f32>>,
     pub(crate) right_panel_dragging: Rc<Cell<bool>>,
+    pub(crate) diff_explorer_width: Rc<Cell<f32>>,
+    pub(crate) diff_explorer_dragging: Rc<Cell<bool>>,
     /// The docked document column's share of the terminal column, live. Held
     /// beside the config value rather than in it for the same reason the two
     /// panel widths are: a drag writes this cell on every mouse move and the
@@ -1925,6 +1927,8 @@ impl Tty7App {
             last_settings_location: (SettingsSection::General, gpui::point(px(0.), px(0.))),
             right_panel_width: Rc::new(Cell::new(right_panel_width)),
             right_panel_dragging: Rc::new(Cell::new(false)),
+            diff_explorer_width: Rc::new(Cell::new(crate::ui::diff_explorer::EXPLORER_DEFAULT_W)),
+            diff_explorer_dragging: Rc::new(Cell::new(false)),
             document_ratio: Rc::new(Cell::new(document_ratio)),
             document_dragging: Rc::new(Cell::new(false)),
             right_panel_visible,
@@ -6709,6 +6713,7 @@ impl Tty7App {
             self.start_rename(index, window, cx);
         } else {
             self.activate(index, window, cx);
+            self.exit_diff_explorer_for_tab(index, window, cx);
         }
     }
 
@@ -10039,7 +10044,12 @@ impl Render for Tty7App {
         // pair and starts choosing between them. Filling, nothing changes: both
         // are rendered, ordered by `overlay_top`, and the front one wins on
         // paint order as it always has.
-        let document_dock_px = self.document_dock_px(window, cx);
+        let diff_explorer = self.render_diff_explorer_workspace(window, cx);
+        let document_dock_px = if diff_explorer.is_some() {
+            None
+        } else {
+            self.document_dock_px(window, cx)
+        };
         // Where the docked header sits. Everywhere but macOS the title bar
         // spans the workspace and leaves the strip above the column empty, so
         // the header goes up into it; on macOS the column already reaches the
@@ -10053,52 +10063,61 @@ impl Render for Tty7App {
             .is_some()
             .then(|| self.render_document_header(document_chrome, window, cx))
             .flatten();
-        let (overlays, document_column) = match document_dock_px {
-            Some(w) => (
-                Vec::new(),
-                self.render_document_column(w, document_chrome, window, cx),
-            ),
-            None => {
-                let diff_overlay = self.render_diff_overlay(
-                    crate::ui::document_column::DocumentChrome::Fill,
-                    window,
-                    cx,
-                );
-                let code_overlay = self.render_code_overlay(
-                    crate::ui::document_column::DocumentChrome::Fill,
-                    window,
-                    cx,
-                );
-                let mut pair = vec![
-                    (OverlayTop::Diff, diff_overlay),
-                    (OverlayTop::Code, code_overlay),
-                ];
-                if self
-                    .tabs
-                    .get(self.active)
-                    .is_some_and(|t| t.overlay_top == OverlayTop::Diff)
-                {
-                    pair.reverse();
+        let (overlays, document_column) = if diff_explorer.is_some() {
+            (Vec::new(), None)
+        } else {
+            match document_dock_px {
+                Some(w) => (
+                    Vec::new(),
+                    self.render_document_column(w, document_chrome, window, cx),
+                ),
+                None => {
+                    let diff_overlay = self.render_diff_overlay(
+                        crate::ui::document_column::DocumentChrome::Fill,
+                        window,
+                        cx,
+                    );
+                    let code_overlay = self.render_code_overlay(
+                        crate::ui::document_column::DocumentChrome::Fill,
+                        window,
+                        cx,
+                    );
+                    let mut pair = vec![
+                        (OverlayTop::Diff, diff_overlay),
+                        (OverlayTop::Code, code_overlay),
+                    ];
+                    if self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|t| t.overlay_top == OverlayTop::Diff)
+                    {
+                        pair.reverse();
+                    }
+                    (
+                        pair.into_iter()
+                            .filter_map(|(_, el)| el)
+                            .collect::<Vec<gpui::AnyElement>>(),
+                        None,
+                    )
                 }
-                (
-                    pair.into_iter()
-                        .filter_map(|(_, el)| el)
-                        .collect::<Vec<gpui::AnyElement>>(),
-                    None,
-                )
             }
         };
         let document_px = document_column
             .as_ref()
             .map_or(0., |_| document_dock_px.unwrap_or_default());
 
-        let right_panel = self.render_right_panel(window, cx);
+        let right_panel = if diff_explorer.is_some() {
+            None
+        } else {
+            self.render_right_panel(window, cx)
+        };
         // A docked document takes the same fork the right panel does: on
         // Windows and Linux the window controls live at the right end of the
         // title bar, so the bar has to span the workspace rather than sit
         // inside the terminal column with a column drawn to the right of it.
         let panel_below_title_bar =
-            (right_panel.is_some() || document_column.is_some()) && !cfg!(target_os = "macos");
+            (right_panel.is_some() || document_column.is_some() || diff_explorer.is_some())
+                && !cfg!(target_os = "macos");
         let (column_title_bar, spanning_title_bar) = if panel_below_title_bar {
             (None, Some(title_bar))
         } else {
@@ -10109,7 +10128,8 @@ impl Render for Tty7App {
         } else {
             (overlays, Vec::new())
         };
-        let has_fill_overlay = !column_overlays.is_empty() || !hoisted_overlays.is_empty();
+        let has_fill_overlay =
+            !column_overlays.is_empty() || !hoisted_overlays.is_empty() || diff_explorer.is_some();
         let panel_px = if right_panel.is_some() {
             self.right_panel_px(window, cx)
         } else {
@@ -10160,15 +10180,24 @@ impl Render for Tty7App {
             .child(body_area)
             .children(column_overlays)
             .when_some(session_overview_overlay, |this, el| this.child(el));
-        let panel_row = div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .child(terminal_column)
-            .when_some(document_column, |this, column| this.child(column))
-            .when_some(right_panel, |this, panel| this.child(panel));
+        let panel_row = match diff_explorer {
+            Some(explorer) => div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .child(explorer),
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .child(terminal_column)
+                .when_some(document_column, |this, column| this.child(column))
+                .when_some(right_panel, |this, panel| this.child(panel)),
+        };
         let main_layout = div()
             .flex_1()
             .min_h_0()

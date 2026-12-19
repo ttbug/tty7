@@ -6,6 +6,7 @@ pub mod atmosphere;
 pub mod code_editor;
 pub mod context_watermark;
 pub mod dialog;
+pub mod diff_explorer;
 pub mod diff_list;
 pub mod diff_overlay;
 pub mod diff_rows;

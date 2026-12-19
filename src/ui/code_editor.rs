@@ -1533,11 +1533,37 @@ impl Tty7App {
         };
         let code = tab.code.get_or_insert_with(|| Box::new(TabCode::new()));
         if code.visible {
+            let explorer_tab = tab
+                .diff_overlay
+                .as_ref()
+                .and_then(|o| o.explorer.as_ref())
+                .map(|e| e.tab);
+            if explorer_tab == Some(crate::ui::diff_explorer::DiffExplorerTab::Files) {
+                self.editor.had_focus = None;
+                self.editor.bar = None;
+                self.file_tree.editing = None;
+                self.close_diff_explorer(window, cx);
+                return;
+            }
             code.visible = false;
+            if explorer_tab == Some(crate::ui::diff_explorer::DiffExplorerTab::Changes) {
+                tab.overlay_top = crate::ui::app::OverlayTop::Diff;
+            }
             self.editor.had_focus = None;
             self.editor.bar = None;
             self.file_tree.editing = None;
-            self.focus_active(window, cx);
+            if explorer_tab == Some(crate::ui::diff_explorer::DiffExplorerTab::Changes) {
+                if let Some(handle) = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|t| t.diff_overlay.as_ref())
+                    .map(|o| o.focus_handle.clone())
+                {
+                    window.focus(&handle, cx);
+                }
+            } else {
+                self.focus_active(window, cx);
+            }
             cx.notify();
             return;
         }
@@ -3430,7 +3456,12 @@ impl Tty7App {
                 }))
                 .into_any_element()
         };
-        let back = self.render_document_terminal_button(chrome, window, cx);
+        let control_chrome = if self.diff_explorer_active(cx) {
+            DocumentChrome::Fill
+        } else {
+            chrome
+        };
+        let back = self.render_document_terminal_button(control_chrome, window, cx);
         row.flex_none()
             // The border is spent on the box, not on the paint: this header
             // shows no rule, but its tiles sit in the band the traffic lights
@@ -3470,7 +3501,7 @@ impl Tty7App {
             )
             // Whatever is left of the bar stays a place to drag the window by.
             .child(div().flex_1().h_full())
-            .child(self.document_layout_switch(chrome, cx))
+            .child(self.document_layout_switch(control_chrome, cx))
             .child(
                 div().occlude().flex_none().ml(px(4.)).child(
                     crate::ui::tab_strip::chrome_tile_sized(

@@ -83,6 +83,25 @@ pub(crate) struct DiffOverlayState {
     /// `None` until the first snapshot arrives: the epoch is keyed by the
     /// repository root, and only a snapshot knows where that is.
     pub(crate) epoch: Option<u64>,
+    /// Present when opened from a sidebar project's `Files & Diff` row in
+    /// three-pane explorer mode (left sidebar + middle navigator + right pane).
+    pub(crate) explorer: Option<crate::ui::diff_explorer::DiffExplorerState>,
+}
+
+impl DiffOverlayState {
+    pub(crate) fn reset_for_source_change(&mut self) {
+        self.load = DiffLoad::Loading;
+        self.loading = false;
+        self.focus = None;
+        self.preview = None;
+        self.preview_loading = None;
+        self.selection = None;
+        self.selecting = false;
+        self.rows = Rc::new(Vec::new());
+        self.rows_key = None;
+        self.epoch = None;
+        self.list.reset(0);
+    }
 }
 
 /// The untracked-file read an overlay is waiting on.
@@ -107,7 +126,7 @@ impl PreviewRead {
 /// Paints the full-window diff surface without inheriting workspace opacity.
 /// The preset's solid or gradient design remains intact, but neither it nor
 /// the plain theme fallback may reveal the OS backdrop through diff text.
-fn diff_overlay_background(
+pub(crate) fn diff_overlay_background(
     active: Option<&crate::ui::presets::ActiveBackground>,
     fallback: Hsla,
 ) -> Background {
@@ -246,6 +265,7 @@ impl Tty7App {
             rows: Rc::new(Vec::new()),
             rows_key: None,
             epoch: None,
+            explorer: None,
         });
         window.focus(&focus_handle, cx);
         self.spawn_diff_probe(cx);
@@ -302,7 +322,12 @@ impl Tty7App {
             .tabs
             .get_mut(active)
             .and_then(|t| t.diff_overlay.take());
-        if taken.is_some() {
+        if let Some(overlay) = taken {
+            if overlay.explorer.is_some()
+                && let Some(code) = self.tabs.get_mut(active).and_then(|t| t.code.as_mut())
+            {
+                code.visible = false;
+            }
             self.focus_active(window, cx);
             cx.notify();
         }
@@ -429,7 +454,7 @@ impl Tty7App {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     }
 
-    fn spawn_diff_probe(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn spawn_diff_probe(&mut self, cx: &mut Context<Self>) {
         let active = self.active;
         let Some(overlay) = self.tabs.get(active).and_then(|t| t.diff_overlay.as_ref()) else {
             return;
@@ -547,6 +572,26 @@ impl Tty7App {
                 Some(snap) => DiffLoad::Ready(Arc::clone(snap)),
                 None => DiffLoad::NotARepo,
             };
+            if let (Some(snap), Some(explorer)) = (snap.as_ref(), overlay.explorer.as_mut()) {
+                let focus_valid = overlay.focus.as_deref().is_some_and(|f| {
+                    snap.files.iter().any(|file| file.path == f)
+                        || snap.untracked.iter().any(|u| u == f)
+                });
+                if !focus_valid {
+                    overlay.focus = None;
+                }
+                if explorer.auto_focus_pending && overlay.focus.is_none() {
+                    let first = snap
+                        .files
+                        .first()
+                        .map(|f| f.path.clone())
+                        .or_else(|| snap.untracked.first().cloned());
+                    if first.is_some() {
+                        overlay.focus = first;
+                        explorer.auto_focus_pending = false;
+                    }
+                }
+            }
             // A new snapshot restarts any untracked preview: the file may
             // have changed with the tree, and the re-read costs one file.
             overlay.preview = None;
@@ -719,9 +764,15 @@ impl Tty7App {
             crate::ui::app::TITLE_BAR_LEAD
         };
         let mono = SharedString::from(self.font_family.clone());
+        let explorer_mode = self.diff_explorer_active(cx);
+        let control_chrome = if explorer_mode {
+            DocumentChrome::Fill
+        } else {
+            chrome
+        };
         let subject = source_subject(&overlay.source, branch);
         let subject_takes_the_slack =
-            chrome.is_dock() && !subject.is_rev && subject.label.is_none();
+            chrome.is_dock() && !explorer_mode && !subject.is_rev && subject.label.is_none();
         let hover = gpui::rgb(cx.global::<crate::ui::presets::Surfaces>().window.hover);
         let row = h_flex().id("diff-overlay-header");
         let row = if chrome.header_is_title_strip() {
@@ -742,7 +793,7 @@ impl Tty7App {
                 + (crate::ui::app::TILE_SIZE - CLOSE_TILE) / 2.))
             .gap_2()
             .items_center()
-            .children(self.render_document_terminal_button(chrome, window, cx))
+            .children(self.render_document_terminal_button(control_chrome, window, cx))
             .child(
                 gpui::svg()
                     .path(subject.icon)
@@ -938,7 +989,7 @@ impl Tty7App {
             // offers. This used to be a right-click menu only, so the one surface
             // whose whole point is showing half a screen of context had no way to
             // ask for the screen.
-            .child(self.document_layout_switch(chrome, cx))
+            .child(self.document_layout_switch(control_chrome, cx))
             .child(
                 div().occlude().flex_shrink_0().child(
                     crate::ui::tab_strip::chrome_tile_sized(
@@ -1081,7 +1132,7 @@ impl Tty7App {
         );
     }
 
-    fn diff_message(&self, text: &'static str, cx: &Context<Self>) -> AnyElement {
+    fn diff_message(&self, text: String, cx: &Context<Self>) -> AnyElement {
         div()
             .flex_1()
             .flex()
@@ -1104,14 +1155,18 @@ impl Tty7App {
         let active = self.active;
         let overlay = self.tabs.get_mut(active)?.diff_overlay.as_mut()?;
 
+        if let Some(msg) = crate::ui::diff_explorer::explorer_empty_message(overlay) {
+            return Some(DiffBody::Message(msg));
+        }
+
         let snap = match &overlay.load {
-            DiffLoad::Loading => return Some(DiffBody::Message(t(L10nKey::DiffReading))),
-            DiffLoad::NotARepo => return Some(DiffBody::Message(t(L10nKey::DiffNotARepo))),
+            DiffLoad::Loading => return Some(DiffBody::Message(t(L10nKey::DiffReading).into())),
+            DiffLoad::NotARepo => return Some(DiffBody::Message(t(L10nKey::DiffNotARepo).into())),
             DiffLoad::Ready(snap) if empty_snapshot(snap) && snap.read_failed => {
-                return Some(DiffBody::Message(t(L10nKey::DiffReadFailed)));
+                return Some(DiffBody::Message(t(L10nKey::DiffReadFailed).into()));
             }
             DiffLoad::Ready(snap) if empty_snapshot(snap) => {
-                return Some(DiffBody::Message(t(L10nKey::DiffWorkingTreeClean)));
+                return Some(DiffBody::Message(t(L10nKey::DiffWorkingTreeClean).into()));
             }
             DiffLoad::Ready(snap) => Arc::clone(snap),
         };
@@ -1122,9 +1177,9 @@ impl Tty7App {
             Some(path) => match &overlay.preview {
                 Some((held, file)) if held == path => match file {
                     Some(file) => Some(Arc::clone(file)),
-                    None => return Some(DiffBody::Message(t(L10nKey::DiffReadFailed))),
+                    None => return Some(DiffBody::Message(t(L10nKey::DiffReadFailed).into())),
                 },
-                _ => return Some(DiffBody::Message(t(L10nKey::DiffReading))),
+                _ => return Some(DiffBody::Message(t(L10nKey::DiffReading).into())),
             },
             None => None,
         };
@@ -1289,7 +1344,7 @@ impl Drag {
 
 /// What the overlay's scrolling area holds this frame.
 enum DiffBody {
-    Message(&'static str),
+    Message(String),
     /// The rows are in [`DiffOverlayState::rows`]; the snapshot rides along
     /// for the few rows whose text is derived from it.
     Rows(Arc<DiffSnapshot>),
@@ -1849,6 +1904,35 @@ fn diff_untracked_row(
         .into_any_element()
 }
 
+/// Theme-aware high-contrast palette for one diff line.
+///
+/// Always keeps code text in full `foreground` ink and uses calibrated
+/// translucent washes (plus a 2px semantic left accent bar and gutter tint)
+/// so added and removed blocks stay unmistakably clear in both dark and light
+/// themes without ever washing out text contrast.
+fn diff_line_colors(
+    kind: LineKind,
+    cx: &gpui::App,
+) -> (Option<Hsla>, Option<Hsla>, Option<Hsla>, Hsla) {
+    let theme = cx.theme();
+    let dark = theme.mode.is_dark();
+    match kind {
+        LineKind::Added => (
+            Some(theme.success.opacity(if dark { 0.88 } else { 0.80 })),
+            Some(theme.success.opacity(if dark { 0.24 } else { 0.18 })),
+            Some(theme.success.opacity(if dark { 0.16 } else { 0.12 })),
+            theme.success,
+        ),
+        LineKind::Removed => (
+            Some(theme.danger.opacity(if dark { 0.88 } else { 0.80 })),
+            Some(theme.danger.opacity(if dark { 0.24 } else { 0.18 })),
+            Some(theme.danger.opacity(if dark { 0.16 } else { 0.12 })),
+            theme.danger,
+        ),
+        LineKind::Context => (None, None, None, theme.muted_foreground),
+    }
+}
+
 fn diff_split_row(
     row: &SplitRow,
     at: &RowAt,
@@ -1859,7 +1943,7 @@ fn diff_split_row(
 ) -> gpui::Div {
     h_flex()
         .w_full()
-        .h(DIFF_LINE_H)
+        .min_h(DIFF_LINE_H)
         .items_stretch()
         .text_xs()
         .font_family(font.clone())
@@ -1890,7 +1974,12 @@ fn diff_split_cell(
     app: &gpui::WeakEntity<Tty7App>,
     cx: &gpui::App,
 ) -> AnyElement {
-    let base = h_flex().flex_1().min_w_0().h_full().items_center();
+    let theme = cx.theme();
+    let base = h_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h(DIFF_LINE_H)
+        .items_stretch();
     let Some(cell) = cell else {
         // Blank, but still this row's half of this column. Left inert it is a
         // dead band under the pointer — no I-beam, a press that starts
@@ -1898,59 +1987,89 @@ fn diff_split_cell(
         // below it. A one-sided change is the ordinary shape of a diff, so
         // that band runs down most of one column.
         let fill = match drag.covers(at, Some(side)) {
-            true => cx.theme().selection,
-            false => cx.theme().muted.opacity(0.3),
+            true => theme.selection,
+            false => theme.foreground.opacity(0.035),
         };
         return diff_row_drag(base, at, Some(side), drag, app)
             .bg(fill)
             .into_any_element();
     };
-    let (marker, tint) = match (cell.changed, side) {
-        (true, Side::Old) => ("−", Some(cx.theme().danger.opacity(0.12))),
-        (true, Side::New) => ("+", Some(cx.theme().success.opacity(0.12))),
-        (false, _) => (" ", None),
+    let kind = match (cell.changed, side) {
+        (true, Side::Old) => LineKind::Removed,
+        (true, Side::New) => LineKind::Added,
+        (false, _) => LineKind::Context,
     };
-    // A selected cell wears the theme's selection colour in place of its own
-    // wash, the way selected text does anywhere else. The `+`/`−` in front of
-    // the code still says which side of the change it is.
-    let fill = match drag.covers(at, Some(side)) {
-        true => Some(cx.theme().selection),
-        false => tint,
+    let marker = unified_marker(kind);
+    let (accent_bar, gutter_tint, body_tint, marker_color) = diff_line_colors(kind, cx);
+    let selected = drag.covers(at, Some(side));
+    let body_fill = if selected {
+        Some(theme.selection)
+    } else {
+        body_tint
+    };
+    let gutter_fill = if selected {
+        Some(theme.selection)
+    } else {
+        gutter_tint
+    };
+    let number_color = if cell.changed {
+        theme.foreground.opacity(0.76)
+    } else {
+        theme.muted_foreground
+    };
+    let code_color = if cell.changed || selected {
+        theme.foreground
+    } else {
+        theme.foreground.opacity(0.92)
     };
     diff_row_drag(base, at, Some(side), drag, app)
-        .when_some(fill, |row, bg| row.bg(bg))
+        .when_some(body_fill, |row, bg| row.bg(bg))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(2.))
+                .when_some(accent_bar, |bar, color| bar.bg(color)),
+        )
         .child(
             h_flex()
                 .flex_shrink_0()
-                .w(px(42.))
+                .w(px(40.))
                 .justify_end()
+                .items_start()
+                .pt(px(1.))
                 .pr_1p5()
-                .text_color(cx.theme().muted_foreground)
+                .when_some(gutter_fill, |g, bg| g.bg(bg))
+                .text_color(number_color)
                 .child(cell.no.map(|n| n.to_string()).unwrap_or_default()),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(16.))
+                .pt(px(1.))
+                .text_center()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(marker_color)
+                .child(marker),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .child(format!("{marker} {}", cell.text)),
+                .py(px(1.))
+                .pr_2()
+                .line_height(px(17.))
+                .text_color(code_color)
+                .child(cell.text.clone()),
         )
         .into_any_element()
 }
 
 /// One line of the unified view.
 ///
-/// Every measurement it shares with [`diff_split_cell`] is shared on purpose —
-/// the same 19px row, the same `text_xs` in the same family, and above all the
-/// same `0.12` wash behind an addition and a removal. The two views are one
-/// diff seen twice; a different green would read as a different thing.
-///
-/// What differs is forced by the shape. The line numbers get 34px a side
-/// rather than 42 (there are two gutters here in front of one column of text,
-/// not one in front of each), and the `+`/`−` gets a column of its own rather
-/// than riding in the text: with three kinds of line stacked in one column, an
-/// inlined marker would leave the context lines' code starting two characters
-/// left of everything else.
+/// Shares the same contrast ladder, semantic accent bar and wrapping metrics
+/// as [`diff_split_cell`] so switching between Split and Unified keeps the
+/// exact same legibility.
 fn diff_unified_row(
     row: &UnifiedRow,
     at: &RowAt,
@@ -1959,52 +2078,81 @@ fn diff_unified_row(
     app: &gpui::WeakEntity<Tty7App>,
     cx: &gpui::App,
 ) -> gpui::Div {
-    let (marker_color, tint) = match row.kind {
-        LineKind::Added => (cx.theme().success, Some(cx.theme().success.opacity(0.12))),
-        LineKind::Removed => (cx.theme().danger, Some(cx.theme().danger.opacity(0.12))),
-        LineKind::Context => (cx.theme().muted_foreground, None),
+    let theme = cx.theme();
+    let changed = row.kind != LineKind::Context;
+    let (accent_bar, gutter_tint, body_tint, marker_color) = diff_line_colors(row.kind, cx);
+    let selected = drag.covers(at, None);
+    let body_fill = if selected {
+        Some(theme.selection)
+    } else {
+        body_tint
+    };
+    let gutter_fill = if selected {
+        Some(theme.selection)
+    } else {
+        gutter_tint
+    };
+    let number_color = if changed {
+        theme.foreground.opacity(0.76)
+    } else {
+        theme.muted_foreground
+    };
+    let code_color = if changed || selected {
+        theme.foreground
+    } else {
+        theme.foreground.opacity(0.92)
     };
     let gutter = |no: Option<u32>| {
         h_flex()
             .flex_shrink_0()
             .w(px(34.))
             .justify_end()
+            .items_start()
+            .pt(px(1.))
             .pr_1p5()
-            .text_color(cx.theme().muted_foreground)
+            .when_some(gutter_fill, |g, bg| g.bg(bg))
+            .text_color(number_color)
             .child(no.map(|n| n.to_string()).unwrap_or_default())
-    };
-    let fill = match drag.covers(at, None) {
-        true => Some(cx.theme().selection),
-        false => tint,
     };
     diff_row_drag(h_flex(), at, None, drag, app)
         .w_full()
-        .h(DIFF_LINE_H)
-        .items_center()
+        .min_h(DIFF_LINE_H)
+        .items_stretch()
         .text_xs()
         .font_family(font.clone())
-        .when_some(fill, |line, bg| line.bg(bg))
+        .when_some(body_fill, |line, bg| line.bg(bg))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(2.))
+                .when_some(accent_bar, |bar, color| bar.bg(color)),
+        )
         .child(gutter(row.old))
         .child(gutter(row.new))
         // The split view's centre rule, in the one place it still means the
         // same thing: everything left of it is a number, everything right of
         // it is the file.
+        .child(div().flex_shrink_0().w(HAIRLINE_W).bg(hunk_rule(cx)))
         .child(
             div()
                 .flex_shrink_0()
-                .w(HAIRLINE_W)
-                .h_full()
-                .bg(hunk_rule(cx)),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(12.))
+                .w(px(16.))
+                .pt(px(1.))
                 .text_center()
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(marker_color)
                 .child(unified_marker(row.kind)),
         )
-        .child(div().flex_1().min_w_0().truncate().child(row.text.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .py(px(1.))
+                .pr_2()
+                .line_height(px(17.))
+                .text_color(code_color)
+                .child(row.text.clone()),
+        )
 }
 
 /// Which layout the overlay draws. One setting for the window, not one per
@@ -3856,6 +4004,7 @@ mod selection_gpui_tests {
                 rows: Rc::new(Vec::new()),
                 rows_key: None,
                 epoch: None,
+                explorer: None,
             });
         });
         (app, vcx)
@@ -4246,5 +4395,24 @@ mod selection_gpui_tests {
             assert_eq!(buf.input.read(cx).text().to_string(), "# Title\n\nhello\n");
         });
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn diff_line_colors_keep_translucent_wash_and_semantic_accent_bars(cx: &mut TestAppContext) {
+        let (_app, mut vcx, _pane) = test_window::harness_with_tabs(cx, 1);
+        vcx.update(|_window, cx| {
+            let (add_bar, add_gutter, add_body, add_marker) = diff_line_colors(LineKind::Added, cx);
+            let (del_bar, del_gutter, del_body, del_marker) =
+                diff_line_colors(LineKind::Removed, cx);
+            let (ctx_bar, ctx_gutter, ctx_body, _) = diff_line_colors(LineKind::Context, cx);
+
+            assert!(add_bar.is_some() && del_bar.is_some());
+            assert!(add_gutter.is_some() && del_gutter.is_some());
+            assert!(ctx_bar.is_none() && ctx_gutter.is_none() && ctx_body.is_none());
+            // Keep line body fills translucent so foreground text always keeps crisp contrast.
+            assert!(add_body.unwrap().a <= 0.20);
+            assert!(del_body.unwrap().a <= 0.20);
+            assert_ne!(add_marker, del_marker);
+        });
     }
 }

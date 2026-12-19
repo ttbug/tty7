@@ -186,6 +186,52 @@ pub fn branch_name(host: &dyn Host, cwd: &Path) -> Option<String> {
     (!sha.is_empty()).then(|| sha.to_string())
 }
 
+/// Resolves the repository's default comparison base branch for branch diffs.
+///
+/// Prefers `origin/HEAD`, then common remote/local default names (`main`,
+/// `master`), and finally the current branch's configured upstream. Returns
+/// `None` outside a repository or when no base ref exists.
+pub fn default_base_branch(host: &dyn Host, cwd: &Path) -> Option<String> {
+    if let Some(out) = git(
+        host,
+        cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    ) {
+        let name = out.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    let verify =
+        |full_ref: &str| git(host, cwd, &["rev-parse", "--verify", "--quiet", full_ref]).is_some();
+    for (full_ref, short) in [
+        ("refs/remotes/origin/main", "origin/main"),
+        ("refs/remotes/origin/master", "origin/master"),
+        ("refs/heads/main", "main"),
+        ("refs/heads/master", "master"),
+    ] {
+        if verify(full_ref) {
+            return Some(short.to_string());
+        }
+    }
+    if let Some(out) = git(
+        host,
+        cwd,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    ) {
+        let name = out.trim();
+        if !name.is_empty() && name != "@{u}" {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
 fn diff_numstat(host: &dyn Host, cwd: &Path) -> Option<(u32, u32)> {
     let out = git(host, cwd, &["diff", "--numstat", "HEAD"])?;
     let mut added = 0u32;
@@ -883,6 +929,30 @@ mod tests {
         let diff = super::diff::probe_diff(&*host, &dir, &Default::default())
             .expect("an empty repository still has a diff");
         assert_eq!(diff.root, snap.root, "probe_diff agrees with probe");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_base_branch_resolves_local_main_from_feature_branch() {
+        let host = h();
+        let dir = std::env::temp_dir().join(format!("tty7-default-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        if git(&*host, &dir, &["init", "--quiet", "-b", "main"]).is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(super::test_support::pin_repo_config(&dir));
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let mut commit = super::test_support::PINS.to_vec();
+        commit.extend_from_slice(&["commit", "--quiet", "-m", "base"]);
+        assert!(git(&*host, &dir, &["add", "-A"]).is_some());
+        assert!(git(&*host, &dir, &commit).is_some());
+        assert!(git(&*host, &dir, &["checkout", "--quiet", "-b", "feature"]).is_some());
+
+        assert_eq!(default_base_branch(&*host, &dir).as_deref(), Some("main"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
