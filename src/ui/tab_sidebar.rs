@@ -1041,6 +1041,71 @@ impl Tty7App {
         };
         let now_ms = now_unix_ms();
 
+        let projects_header = h_flex()
+            .debug_selector(|| "sidebar-projects-header".into())
+            .flex_shrink_0()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px(px(row_metrics::LIST_PAD + 2.))
+            .pt(px(2.))
+            .pb(px(GROUP_GAP - 2.))
+            .text_size(px(11.5))
+            .text_color(cx.theme().muted_foreground)
+            .font_features(tabular())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t(L10nKey::SidebarProjectsLabel)),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(cx.theme().muted_foreground.opacity(0.14))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground.opacity(0.85))
+                            .child(display_projects.to_string()),
+                    ),
+            )
+            .child({
+                let active_overview = self.session_overview.is_some();
+                let muted = cx.theme().muted_foreground;
+                let fg = cx.theme().foreground;
+                div()
+                    .id("sidebar-sessions-count")
+                    .debug_selector(|| "sidebar-sessions-count".into())
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(active_overview, |el| {
+                        el.bg(muted.opacity(0.18)).text_color(fg)
+                    })
+                    .hover(move |s| s.bg(muted.opacity(0.14)).text_color(fg))
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(t(
+                            L10nKey::SidebarSessionsOverviewTooltip,
+                        ))
+                        .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_session_overview(window, cx);
+                    }))
+                    .child(t_fmt(
+                        L10nKey::SidebarSessionsCount,
+                        &[("n", &self.tabs.len().to_string())],
+                    ))
+            });
+
         let mut list = v_flex()
             .id("tab-sidebar-list")
             // A folder dragged in from Finder is pinned as a group of its own.
@@ -1056,70 +1121,7 @@ impl Tty7App {
             .px(px(row_metrics::LIST_PAD))
             .pt(px(2.))
             .pb(px(16.))
-            .gap(px(GROUP_GAP))
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .px(px(2.))
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .font_features(tabular())
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(t(L10nKey::SidebarProjectsLabel)),
-                            )
-                            .child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(5.))
-                                    .bg(cx.theme().muted_foreground.opacity(0.14))
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().foreground.opacity(0.85))
-                                    .child(display_projects.to_string()),
-                            ),
-                    )
-                    .child({
-                        let active_overview = self.session_overview.is_some();
-                        let muted = cx.theme().muted_foreground;
-                        let fg = cx.theme().foreground;
-                        div()
-                            .id("sidebar-sessions-count")
-                            .debug_selector(|| "sidebar-sessions-count".into())
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .when(active_overview, |el| {
-                                el.bg(muted.opacity(0.18)).text_color(fg)
-                            })
-                            .hover(move |s| s.bg(muted.opacity(0.14)).text_color(fg))
-                            .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new(t(
-                                    L10nKey::SidebarSessionsOverviewTooltip,
-                                ))
-                                .build(window, cx)
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_session_overview(window, cx);
-                            }))
-                            .child(t_fmt(
-                                L10nKey::SidebarSessionsCount,
-                                &[("n", &self.tabs.len().to_string())],
-                            ))
-                    }),
-            );
+            .gap(px(GROUP_GAP));
 
         // A search outranks a fold. Typing something that matches a row inside
         // a folded group has to show that row — a box that says nothing
@@ -3512,6 +3514,7 @@ impl Tty7App {
                         cx,
                     ))
                     .child(brand)
+                    .child(projects_header)
                     .child(list)
                     .child(workspace_footer),
             )
@@ -7739,6 +7742,81 @@ mod fold_tests {
             scroll.offset().y < px(0.),
             "activating an off-screen tab should still reveal it via sidebar_scroll, got {:?}",
             scroll.offset().y
+        );
+    }
+
+    #[gpui::test]
+    fn sidebar_projects_header_stays_fixed_when_list_scrolls(cx: &mut TestAppContext) {
+        use gpui::{ScrollDelta, ScrollWheelEvent, point};
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 12);
+        vcx.simulate_resize(gpui::size(px(1200.), px(360.)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let scroll = app.read_with(&vcx, |app, _| app.sidebar_scroll.clone());
+        assert!(
+            scroll.max_offset().y > px(0.),
+            "sidebar list should overflow vertically in a 360px window, got {:?}",
+            scroll.max_offset()
+        );
+
+        let header_before = vcx
+            .debug_bounds("sidebar-projects-header")
+            .expect("sidebar projects header bounds");
+        let count_before = vcx
+            .debug_bounds("sidebar-sessions-count")
+            .expect("sidebar sessions count bounds");
+        let row0_before = vcx
+            .debug_bounds("sidebar-tab-row-0")
+            .expect("first sidebar tab row bounds");
+        assert!(
+            header_before.bottom() <= scroll.bounds().top() + px(0.5),
+            "projects header ({header_before:?}) must sit above scrolling list ({:?})",
+            scroll.bounds()
+        );
+
+        let bounds = scroll.bounds();
+        vcx.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
+        vcx.simulate_event(ScrollWheelEvent {
+            position: bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: Default::default(),
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(
+            scroll.offset().y < px(0.),
+            "wheel scroll should scroll the sidebar list, got {:?}",
+            scroll.offset().y
+        );
+        let header_after = vcx
+            .debug_bounds("sidebar-projects-header")
+            .expect("sidebar projects header bounds after scroll");
+        let count_after = vcx
+            .debug_bounds("sidebar-sessions-count")
+            .expect("sidebar sessions count bounds after scroll");
+        let row0_after = vcx
+            .debug_bounds("sidebar-tab-row-0")
+            .expect("first sidebar tab row bounds after scroll");
+        assert_eq!(header_after, header_before);
+        assert_eq!(count_after, count_before);
+        assert!(
+            row0_after.top() < row0_before.top(),
+            "first tab row should move up on scroll: before={row0_before:?}, after={row0_after:?}"
+        );
+
+        vcx.simulate_click(count_after.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("session-overview-overlay").is_some(),
+            "session count button should still open the overview after scrolling"
         );
     }
 
