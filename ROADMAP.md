@@ -10,6 +10,12 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 
 ## 已完成
 
+- 2026-12-22 10:17 Apple Silicon DMG 本地构建（HEAD `7a9b2df8`，含工作区未提交的 `src/ui/tab_sidebar.rs`、`src/ui/agent_wheel.rs` SSH 分组新建入口改动）：`cargo build --release --locked --offline --target aarch64-apple-darwin`（5m48s）与 updater（8.6s）构建通过。产物位于 `dist/local-20261222-build-1010/`，DMG 39343138 bytes、SHA-256 `152650510cd22993270e5b6e8bceac2c265e384090758c9cf2264555fe1214db`；ZIP 34338098 bytes、SHA-256 `f76fe84b352f4b960b9d5e94d15b4ebf7c206fc095c0cee7b117cfa65f95da10`。DMG CRC VALID、只读挂载含 `tty7.app` 与 `Applications` 入口、版本 26.10.0、ad-hoc 严格签名、三个 thin arm64 可执行文件与 release UUID 一致及 ZIP 完整性均通过。旧产物保留；未公证，仅供本机测试，尚未启动验证。
+
+- 2026-12-22 恢复侧边栏 SSH 主机分组的新建按钮与右键「新建标签页」入口：`src/ui/tab_sidebar.rs` 从目标分组内查找匹配主机的可复用会话，原生 SSH 复用并重新解析连接规格及远端目录，普通 SSH 重放该会话的连接参数；不再依赖当前选中的本地或其他主机标签页，失效分组提示不回退新建本地 Shell。`src/ui/agent_wheel.rs` 接入目标主机的 Agent 启动，按新建标签页身份等待原生 SSH Connected 或普通 SSH 远端 Shell 提示符后发送命令，切换当前标签页不改变目标。新增 3 项 GPUI 回归，覆盖按钮／轮盘、目标连接选择、失效来源、主机匹配与认证等待。侧边栏及轮盘测试 102 passed／0 failed；测试代码编译、格式和 diff 检查通过。真实 SSH／桌面验收待完成，未重新打包。
+
+- 2026-12-22 09:00 Apple Silicon DMG 本地构建（HEAD `7a9b2df8`「固定侧栏项目汇总行并记录 DMG 构建」，工作区干净）：`cargo build --release --locked --target aarch64-apple-darwin`（6m24s，仅既有 `download_file` 未使用警告）与 updater（8.5s）构建通过。产物位于 `dist/local-20261222-build-0853/`，DMG 39232272 bytes、SHA-256 `8f341dd2af346894ce12be603b716fb4456a8496fddb3b16d4985f50b2d3bb48`；ZIP 34334630 bytes、SHA-256 `abf925425bd9e7ee4563368cd7ade2696ee43f7781ad1aeee53c7cd1d489ac3f`。DMG CRC VALID、只读挂载含 `tty7.app` 与 `Applications` 入口、版本 26.10.0、ad-hoc 严格签名、三个 thin arm64 可执行文件与 release UUID 逐一一致（`9E481B6F-6DE3-3027-9E00-C41365270857`、`43ACADD5-016A-3214-B94F-BA3A13B396BD`、`716CE922-7F70-3800-A1A0-99F0D93D45AD`）、ZIP 完整性均通过。旧产物保留；未公证，仅供本机测试，尚未启动验证。
+
 - 2026-12-20 Apple Silicon DMG 本地构建：基于当前工作区（含未提交改动）使用 `--locked` 完成 release 与 updater 构建，并通过 `.github/scripts/bundle-macos.sh` 生成独立产物目录 `dist/local-20261220-092835/`。DMG SHA-256 `cb44d8e24c1faa8d8507123e0c185ec8562acf384d734563a8bb2b5849bdf222`；ZIP SHA-256 `655d6ff70afe29ceb2df55c644cb2f0158c30256ae18d651281db39573879361`。DMG CRC、ZIP 完整性、只读挂载、`tty7.app` 与 `Applications` 入口、版本 26.10.0、ad-hoc 深度签名及三个 thin arm64 可执行文件均通过；无 Developer ID 签名与公证，仅供本机测试。
 
 - 2026-12-20 Apple Silicon DMG 本地构建：基于当前工作区（含未提交改动）使用 `--locked` 完成 release 与 updater 构建，并通过 `.github/scripts/bundle-macos.sh` 生成独立产物目录 `dist/local-20261220-090541/`。DMG 39338284 bytes，SHA-256 `02ad9d31b2f4771f4e1f00694f70ed55612519fa9d783c791ead959850a32290`；ZIP 34335051 bytes，SHA-256 `c548b0a26cd20c03eb7653795ecc33c8d8c435027ab047bd20f187303e41dbaf`。DMG CRC、ZIP 完整性、只读挂载、`tty7.app` 与 `Applications` 入口、版本 26.10.0、ad-hoc 深度签名及三个 thin arm64 可执行文件均通过；无 Developer ID 签名与公证，仅供本机测试。
@@ -183,6 +189,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 
 ## 进行中
 
+- SSH 分组新建入口待真实桌面与 SSH 验收；普通 `ssh` 路径的 Agent 自动启动依赖远端 Shell 提示符集成，未收到提示符时继续等待，避免将命令发送到密码认证提示符。
+
 - 第四阶段待真实 Agent 与 SSH 验收，重点检查远程窗格就绪、切换会话、重启后连续交接和手动确认。需求来自 Agent 摘要及用户编辑，不保证逐字还原。旧记录缺少接手凭据时仍可手动确认，无法自动继承原文。
 - 第三阶段待真实 Agent 与 SSH 联调，重点验收多轮复审、不同 Agent 的格式遵循、会话切换与重启后手动读取结果。复审结论取自 Agent，未独立执行其报告中的验证命令。
 - 第二阶段待真实 Agent 和 SSH 联调，重点检查远端 Git 范围、长文档预览、编辑后实际接收内容和小窗口操作。预览为采集时快照，未检测确认前的工作区变化。
@@ -206,6 +214,10 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 - 无。此前在 HEAD `0fb1808e` 隔离副本复现的两项 core 测试失败已修复，当前全量测试通过；真实 Agent 与 SSH 验收仍列于「进行中」。
 
 ## 最近验证
+
+- 2026-12-22 10:17 DMG 打包验证（含未提交的 SSH 分组新建入口改动）。`hdiutil verify` CRC VALID，`unzip -t` 无错误；只读挂载后确认 `tty7.app`、`Applications` 指向 `/Applications`、`CFBundleShortVersionString=26.10.0`、`codesign --verify --deep --strict` 通过；`tty7-app`／`tty7`／`tty7-updater` 均为 thin arm64 且 UUID 与 release 产物一致。ad-hoc 签名、未公证，未启动真实桌面。
+
+- 2026-12-22 SSH 分组新建入口：`cargo test -p tty7 --bin tty7-app --offline -- ui::tab_sidebar:: ui::agent_wheel:: --quiet`（102 passed／0 failed，含新增 3 项 GPUI 回归）、`cargo check -p tty7 --tests --offline`、`cargo fmt --check` 与 `git diff --check` 通过；保留既有链接器 unwind 与依赖未来兼容性警告。未启动真实 SSH 连接或重新生成 DMG。
 
 - 2026-12-16 合并 `main` `129f82e2`：`cargo fmt --check`、`cargo check -p tty7 -p tty7-server -p tty7-cli --tests --locked`、`bash .github/scripts/check-host-boundary.sh`（161 个文件）、`git diff --cached --check` 通过。`cargo test -p tty7-core --lib --locked --offline -- --quiet`（1899 passed／4 ignored）；`cargo test -p tty7 --bin tty7-app --locked --offline -- terminal:: ui::code_editor:: ui::agent_wheel:: ui::atmosphere:: ui::tab_sidebar:: ui::tab_strip:: ui::session_overview:: ui::handoff_prompt:: ui::review_prompt:: ui::review_issues:: ui::relay_preview:: ui::context_watermark:: ui::settings:: ui::i18n:: --quiet`（1491 passed）；`core::update::`（34 passed），均无失败。仅有既有链接器 unwind 与依赖未来兼容性警告；离线检查首次因缺少上游托盘依赖缓存停止，下载锁文件指定版本后完成检查。
 

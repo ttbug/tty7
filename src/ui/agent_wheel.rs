@@ -439,6 +439,15 @@ impl Tty7App {
                 self.new_tab_in_group(state.group_key, window, cx);
             }
             AgentWheelTarget::Agent(agent) => {
+                let command = agent.launch_command(&cx.global::<Config>().agent_launch);
+                if let GroupKey::Auto(AutoKey::SshHost(host)) = &state.group_key {
+                    if self.new_tab_on_sidebar_host(host, window, cx).is_some() {
+                        self.run_sidebar_ssh_agent(host.clone(), command, cx);
+                        self.record_wheel_agent_launch(agent, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 let folder = match &state.group_key {
                     GroupKey::Pinned(id) => self
                         .sidebar_groups
@@ -448,23 +457,87 @@ impl Tty7App {
                     GroupKey::Auto(AutoKey::SshHost(_)) => None,
                 };
                 let has_folder = folder.is_some();
-                let command = agent.launch_command(&cx.global::<Config>().agent_launch);
                 if let Some(slot) = self.new_tab_slot(folder, None, window, cx) {
                     self.seat_tab_in_group(self.active, state.group_key, has_folder, cx);
                     crate::ui::agent_launch::run_when_ready(&slot, command, cx);
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    self.update_config(cx, |cfg| {
-                        cfg.agent_frecency
-                            .entry(agent.slug().to_string())
-                            .or_default()
-                            .last_used = now;
-                    });
+                    self.record_wheel_agent_launch(agent, cx);
                 }
             }
         }
         cx.notify();
+    }
+
+    fn record_wheel_agent_launch(&mut self, agent: CLIAgent, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.update_config(cx, |cfg| {
+            cfg.agent_frecency
+                .entry(agent.slug().to_string())
+                .or_default()
+                .last_used = now;
+        });
+    }
+
+    /// Follow the new tab even when its workspace pane is still connecting.
+    /// A local or authentication prompt must never receive the agent command.
+    pub(crate) fn run_sidebar_ssh_agent(
+        &self,
+        host: String,
+        command: String,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.tabs[self.active].tree_id.get();
+        cx.spawn(async move |app, cx| {
+            let mut prompt_deadline = None;
+            loop {
+                let waiting = app.read_with(cx, |app, cx| {
+                    use crate::daemon::protocol::{RemoteKind, SshPhase};
+                    let tab = app.tabs.iter().find(|tab| tab.tree_id.get() == tab_id)?;
+                    let slot = tab.pane.first_leaf()?;
+                    let Some(view) = slot.terminal() else {
+                        return Some(true);
+                    };
+                    let view = view.read(cx);
+                    if view.terminal.exited
+                        || matches!(view.ssh_phase(), Some(SshPhase::Failed { .. }))
+                    {
+                        return None;
+                    }
+                    let ready = view.remote_context().is_some_and(|r| {
+                        r.target == host
+                            && match r.kind {
+                                RemoteKind::NativeSsh => {
+                                    view.ssh_phase() == Some(SshPhase::Connected)
+                                }
+                                // Foreground `ssh` is visible even while it
+                                // asks for a password. Only the far shell's
+                                // prompt proves that authentication finished.
+                                RemoteKind::Ssh => view.terminal.at_prompt(),
+                                _ => false,
+                            }
+                    });
+                    if !ready {
+                        prompt_deadline = None;
+                        return Some(true);
+                    }
+                    let deadline = prompt_deadline
+                        .get_or_insert_with(|| std::time::Instant::now() + Duration::from_secs(3));
+                    if view.terminal.at_prompt() || std::time::Instant::now() >= *deadline {
+                        view.run_command_line(&command);
+                        return None;
+                    }
+                    Some(true)
+                });
+                if !matches!(waiting, Ok(Some(true))) {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn render_agent_wheel_overlay(

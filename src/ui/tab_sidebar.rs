@@ -2435,9 +2435,7 @@ impl Tty7App {
             let show_files_row = is_card && !folded && shared_git.is_some();
             let header = section.name.clone().map(|name| {
                 let ts = window.text_system();
-                let show_add = group_key
-                    .as_ref()
-                    .is_some_and(|k| !matches!(k, GroupKey::Auto(AutoKey::SshHost(_))));
+                let show_add = group_key.is_some();
                 let show_pin_btn = pinned || auto_key_here.is_some();
                 let action_count = usize::from(show_add) + usize::from(show_pin_btn);
                 let actions_w = if action_count > 0 {
@@ -4448,6 +4446,10 @@ impl Tty7App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let GroupKey::Auto(AutoKey::SshHost(host)) = &key {
+            self.new_tab_on_sidebar_host(host, window, cx);
+            return;
+        }
         let before = self.tabs.len();
         let folder = match &key {
             GroupKey::Pinned(id) => self
@@ -4466,6 +4468,64 @@ impl Tty7App {
             return;
         }
         self.seat_tab_in_group(self.active, key, has_folder, cx);
+    }
+
+    /// Use a pane from the requested host group, never the active tab, which
+    /// may belong to another machine. Stale group hints are not connections.
+    fn sidebar_host_source(
+        &self,
+        host: &str,
+        cx: &gpui::App,
+    ) -> Option<gpui::Entity<crate::terminal::view::TerminalView>> {
+        let key = GroupKey::Auto(AutoKey::SshHost(host.into()));
+        self.tabs
+            .iter()
+            .zip(self.sidebar_group_keys(cx))
+            .filter(|(_, group)| group.as_ref() == Some(&key))
+            .find_map(|(tab, _)| {
+                let leaf = tab.pane.first_leaf()?;
+                let view = leaf.terminal()?;
+                let source = view.read(cx);
+                (ssh_host(source.remote_context().as_ref()).as_deref() == Some(host)
+                    && !source.terminal.exited
+                    && (source.ssh_spec().is_some()
+                        || source.remote_context().is_some_and(|r| !r.argv.is_empty())))
+                .then(|| view.clone())
+            })
+    }
+
+    pub(crate) fn new_tab_on_sidebar_host(
+        &mut self,
+        host: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::ui::pane::PaneSlot> {
+        let source = self.sidebar_host_source(host, cx)?;
+        let source = source.read(cx);
+        let spec = source.ssh_spec();
+        let cwd = source.cwd();
+        let remote = source.remote_context()?;
+        let before = self.tabs.len();
+        let slot = if let Some(spec) = spec {
+            let spec = crate::ui::ssh_connect::resolve_persisted_ssh_spec(spec, cx);
+            self.open_native_ssh_tab(spec, cwd, window, cx);
+            if self.tabs.len() == before {
+                return None;
+            }
+            self.tabs[self.active].pane.first_leaf()?
+        } else {
+            let slot = self.new_tab_slot(cwd, None, window, cx)?;
+            let line = crate::terminal::git_data::shell_quote(&remote.argv);
+            crate::ui::agent_launch::run_when_ready(&slot, line, cx);
+            slot
+        };
+        self.seat_tab_in_group(
+            self.active,
+            GroupKey::Auto(AutoKey::SshHost(host.into())),
+            false,
+            cx,
+        );
+        Some(slot)
     }
 
     pub(crate) fn seat_tab_in_group(
@@ -4892,21 +4952,16 @@ fn auto_header_menu(
     app: &gpui::WeakEntity<Tty7App>,
 ) -> gpui_component::menu::PopupMenu {
     let pin = key.clone();
-    let mut menu = menu.min_w(px(200.)).item(menu_item(
+    let menu = menu.min_w(px(200.)).item(menu_item(
         L10nKey::SidebarPinGroup,
         app,
         move |this, _, cx| this.pin_auto_group(pin.clone(), cx),
     ));
-    // A host group has no directory to open a tab in, and no way to open a
-    // shell on the host that would not guess at how the others got there.
-    if let AutoKey::Repo(_) = &key {
-        menu = menu.item(menu_item(
-            L10nKey::SidebarGroupNewTab,
-            app,
-            move |this, w, cx| this.new_tab_in_group(GroupKey::Auto(key.clone()), w, cx),
-        ));
-    }
-    menu
+    menu.item(menu_item(
+        L10nKey::SidebarGroupNewTab,
+        app,
+        move |this, w, cx| this.new_tab_in_group(GroupKey::Auto(key.clone()), w, cx),
+    ))
 }
 
 /// Where a tab about to be spawned goes, worked out before it exists — see
@@ -5420,6 +5475,236 @@ mod fold_tests {
         app.update(&mut vcx, |app, _| {
             assert_eq!(app.tabs[app.active].tree_id.get(), parent_id);
         });
+    }
+
+    #[gpui::test]
+    fn sidebar_ssh_group_add_opens_wheel_from_another_tab(cx: &mut TestAppContext) {
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let key = GroupKey::Auto(AutoKey::SshHost("target-box".into()));
+        app.update(&mut vcx, |app, cx| {
+            *app.tabs[1].auto_group.borrow_mut() = key.auto().cloned();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let add = vcx
+            .debug_bounds("sidebar-group-add-0")
+            .expect("SSH group add button");
+        vcx.simulate_mouse_down(add.center(), MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(add.center(), MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        app.update_in(&mut vcx, |app, window, cx| {
+            assert_eq!(app.active, 0);
+            assert_eq!(app.agent_wheel.as_ref().unwrap().group_key, key);
+            assert!(app.sidebar_host_source("target-box", cx).is_none());
+            app.new_tab_in_group(key.clone(), window, cx);
+            assert_eq!(
+                app.tabs.len(),
+                2,
+                "a stale hint must not spawn a local shell"
+            );
+            assert_eq!(app.active, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_ssh_group_source_matches_target_not_active_tab(cx: &mut TestAppContext) {
+        use crate::daemon::protocol::{DaemonMsg, RemoteContext, RemoteKind};
+        use crate::ui::pane::{Pane, PaneSlot};
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 3);
+        streams[1] = app.update_in(&mut vcx, |app, window, cx| {
+            let (view, stream) = crate::terminal::view::quiet_test_ssh_pane(10, window, cx);
+            app.tabs[1].pane = Pane::leaf(PaneSlot::Ready(view));
+            stream
+        });
+        for (i, kind, host) in [
+            (1, RemoteKind::NativeSsh, "build-box"),
+            (2, RemoteKind::Ssh, "other-box"),
+        ] {
+            DaemonMsg::RemoteContext(Some(RemoteContext {
+                kind,
+                argv: vec!["ssh".into(), host.into()],
+                target: host.into(),
+            }))
+            .encode(&mut streams[i])
+            .unwrap();
+        }
+        for _ in 0..100 {
+            if app.update(&mut vcx, |app, cx| {
+                app.sidebar_host_source("build-box", cx).is_some()
+                    && app.sidebar_host_source("other-box", cx).is_some()
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.update(&mut vcx, |app, cx| {
+            for active in [0, 2] {
+                app.active = active;
+                let source = app.sidebar_host_source("build-box", cx).unwrap();
+                assert_eq!(
+                    source.entity_id(),
+                    app.tabs[1].pane.first_leaf().unwrap().entity_id()
+                );
+                assert_eq!(source.read(cx).ssh_spec().unwrap().host, "build-box");
+                let other = app.sidebar_host_source("other-box", cx).unwrap();
+                assert!(other.read(cx).ssh_spec().is_none());
+                assert_eq!(
+                    other.read(cx).remote_context().unwrap().argv,
+                    ["ssh", "other-box"]
+                );
+            }
+            assert!(app.sidebar_host_source("missing", cx).is_none());
+            let view = app.tabs[1]
+                .pane
+                .first_leaf()
+                .unwrap()
+                .terminal()
+                .unwrap()
+                .clone();
+            view.update(cx, |view, _| view.terminal.exited = true);
+            assert!(app.sidebar_host_source("build-box", cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_ssh_agent_waits_for_target_and_authentication(cx: &mut TestAppContext) {
+        use crate::daemon::protocol::{ClientMsg, DaemonMsg, RemoteContext, RemoteKind, SshPhase};
+        let (app, mut vcx, mut streams) = harness_with_tabs(cx, 2);
+        let mut reader = streams[1].try_clone().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(msg) = ClientMsg::read(&mut reader) {
+                if let ClientMsg::Input(bytes) = msg {
+                    let _ = sent.send(bytes);
+                }
+            }
+        });
+        let context = |host: &str| {
+            DaemonMsg::RemoteContext(Some(RemoteContext {
+                kind: RemoteKind::NativeSsh,
+                argv: vec![],
+                target: host.into(),
+            }))
+        };
+        context("target-box").encode(&mut streams[1]).unwrap();
+        DaemonMsg::SshStatus {
+            phase: SshPhase::Authenticating,
+        }
+        .encode(&mut streams[1])
+        .unwrap();
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut streams[1])
+        .unwrap();
+        app.update(&mut vcx, |app, cx| {
+            app.active = 1;
+            app.run_sidebar_ssh_agent("target-box".into(), "codex".into(), cx);
+            app.active = 0;
+        });
+        vcx.run_until_parked();
+        vcx.background_executor
+            .advance_clock(Duration::from_secs(4));
+        vcx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "authentication must never receive the command"
+        );
+        context("other-box").encode(&mut streams[1]).unwrap();
+        DaemonMsg::SshStatus {
+            phase: SshPhase::Connected,
+        }
+        .encode(&mut streams[1])
+        .unwrap();
+        for _ in 0..20 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(50));
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            received.try_recv().is_err(),
+            "a different host must never receive the command"
+        );
+        context("target-box").encode(&mut streams[1]).unwrap();
+        let mut input = None;
+        for _ in 0..100 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(50));
+            vcx.run_until_parked();
+            if let Ok(bytes) = received.try_recv() {
+                input = Some(bytes);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(input, Some(b"codex\r".to_vec()));
+        assert!(received.try_recv().is_err(), "send once only");
+        app.update(&mut vcx, |app, _| assert_eq!(app.active, 0));
+
+        // A regular ssh process reports its target before authentication;
+        // unlike native SSH it has no Connected phase to wait for.
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: false,
+            last_exit: None,
+        }
+        .encode(&mut streams[1])
+        .unwrap();
+        DaemonMsg::RemoteContext(Some(RemoteContext {
+            kind: RemoteKind::Ssh,
+            argv: vec!["ssh".into(), "nested-box".into()],
+            target: "nested-box".into(),
+        }))
+        .encode(&mut streams[1])
+        .unwrap();
+        for _ in 0..100 {
+            if app.update(&mut vcx, |app, cx| {
+                let slot = app.tabs[1].pane.first_leaf().unwrap();
+                let view = slot.terminal().unwrap().read(cx);
+                !view.terminal.at_prompt()
+                    && view
+                        .remote_context()
+                        .is_some_and(|r| r.kind == RemoteKind::Ssh)
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.update(&mut vcx, |app, cx| {
+            app.active = 1;
+            app.run_sidebar_ssh_agent("nested-box".into(), "claude".into(), cx);
+            app.active = 0;
+        });
+        vcx.run_until_parked();
+        vcx.background_executor
+            .advance_clock(Duration::from_secs(4));
+        vcx.run_until_parked();
+        assert!(
+            received.try_recv().is_err(),
+            "an ssh password prompt must not receive the agent"
+        );
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut streams[1])
+        .unwrap();
+        let mut input = None;
+        for _ in 0..100 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(50));
+            vcx.run_until_parked();
+            if let Ok(bytes) = received.try_recv() {
+                input = Some(bytes);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(input, Some(b"claude\r".to_vec()));
     }
 
     #[gpui::test]
