@@ -10,6 +10,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 
 ## 已完成
 
+- 2026-12-24 解决 `main`（`6cc781a9`）合入 `feat/one` 的冲突：`src/terminal/search.rs` 同时保留当前分支的 `file://` 内置文件阅读器路由与 main 的路径候选复用、长文本解析优化，新增 URL 返回结构及禁用文件识别的回归测试；`crates/tty7-core/src/daemon/pane.rs` 将当前分支 OSC 7501 测试中已被 main 移除的 `detached_reply` 调用同步为 `Query::reply`。侧边栏、SSH 分组新建入口、Files & Diff 等分支功能文件保持不变。搜索测试 76 项、桌面相关回归 1282 项和 OSC 7501 定向测试 1 项通过，受影响 crate 的测试代码编译、格式和差异检查通过；冲突已解决，合并提交尚未创建。
+
 - 2026-12-22 10:17 Apple Silicon DMG 本地构建（HEAD `7a9b2df8`，含工作区未提交的 `src/ui/tab_sidebar.rs`、`src/ui/agent_wheel.rs` SSH 分组新建入口改动）：`cargo build --release --locked --offline --target aarch64-apple-darwin`（5m48s）与 updater（8.6s）构建通过。产物位于 `dist/local-20261222-build-1010/`，DMG 39343138 bytes、SHA-256 `152650510cd22993270e5b6e8bceac2c265e384090758c9cf2264555fe1214db`；ZIP 34338098 bytes、SHA-256 `f76fe84b352f4b960b9d5e94d15b4ebf7c206fc095c0cee7b117cfa65f95da10`。DMG CRC VALID、只读挂载含 `tty7.app` 与 `Applications` 入口、版本 26.10.0、ad-hoc 严格签名、三个 thin arm64 可执行文件与 release UUID 一致及 ZIP 完整性均通过。旧产物保留；未公证，仅供本机测试，尚未启动验证。
 
 - 2026-12-22 恢复侧边栏 SSH 主机分组的新建按钮与右键「新建标签页」入口：`src/ui/tab_sidebar.rs` 从目标分组内查找匹配主机的可复用会话，原生 SSH 复用并重新解析连接规格及远端目录，普通 SSH 重放该会话的连接参数；不再依赖当前选中的本地或其他主机标签页，失效分组提示不回退新建本地 Shell。`src/ui/agent_wheel.rs` 接入目标主机的 Agent 启动，按新建标签页身份等待原生 SSH Connected 或普通 SSH 远端 Shell 提示符后发送命令，切换当前标签页不改变目标。新增 3 项 GPUI 回归，覆盖按钮／轮盘、目标连接选择、失效来源、主机匹配与认证等待。侧边栏及轮盘测试 102 passed／0 failed；测试代码编译、格式和 diff 检查通过。真实 SSH／桌面验收待完成，未重新打包。
@@ -214,6 +216,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 - 无。此前在 HEAD `0fb1808e` 隔离副本复现的两项 core 测试失败已修复，当前全量测试通过；真实 Agent 与 SSH 验收仍列于「进行中」。
 
 ## 最近验证
+
+- 2026-12-24 合并冲突验证：`cargo test -p tty7 --locked --offline terminal::search:: -- --nocapture`（76 passed）；`cargo test -p tty7 --bin tty7-app --locked --offline -- terminal:: ui::tab_sidebar:: ui::agent_wheel:: ui::right_panel:: ui::diff_explorer:: --quiet`（1282 passed）；`cargo test -p tty7-core --lib --locked --offline -- osc7501_reader_answers_fragmented_probes_before_detached_da1 --quiet`（1 passed）；`cargo check -p tty7 -p tty7-core -p tty7-cli -p tty7-server --tests --locked --offline`、`cargo fmt --check`、`git diff --check` 与 `git diff --cached --check` 通过。仅有既有未使用函数、链接器 unwind 与依赖未来兼容性警告；未做真实桌面或 SSH 端到端验收。
 
 - 2026-12-22 10:17 DMG 打包验证（含未提交的 SSH 分组新建入口改动）。`hdiutil verify` CRC VALID，`unzip -t` 无错误；只读挂载后确认 `tty7.app`、`Applications` 指向 `/Applications`、`CFBundleShortVersionString=26.10.0`、`codesign --verify --deep --strict` 通过；`tty7-app`／`tty7`／`tty7-updater` 均为 thin arm64 且 UUID 与 release 产物一致。ad-hoc 签名、未公证，未启动真实桌面。
 
