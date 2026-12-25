@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Shortcuts for the next and previous workspace** — ⌃⌘→ and ⌃⌘← on macOS,
+  Ctrl+Shift+PgDn and Ctrl+Shift+PgUp on Windows and Linux. They work like
+  ⌃⇥: keep the modifiers held to move along the list, and let go to open the
+  workspace you stopped on. The ones you pass are not opened, and the order is
+  the workspaces' numbers, so it does not change as you switch. Rebind them as
+  `NextWorkspace` and `PrevWorkspace`. At a prompt on macOS, ⌃⌘← and ⌃⌘→ used to
+  do the same as ⌘← and ⌘→, which still go to the start and end of the line
+  (#1384).
+
 - **Refresh in the Files header** — The Files tab's heading has a Refresh
   button, like the SFTP browser's, that re-reads every folder the tree is
   showing (#1244).
@@ -61,6 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   readers see no change.
 
 ### Changed
+
+- **⌘W on an empty window closes it** — Closing the last tab still leaves the
+  window on the home page, but pressing ⌘W again there now closes the window.
+  It used to do nothing. Unlike the window's close button, it keeps the
+  workspace: closing an empty window that way deletes the workspace, and one
+  press too many shouldn't take its name and closed tabs with it. Holding ⌘W
+  to clear the tabs stops at the home page; only a fresh press closes the
+  window. Ctrl+Shift+W does the same on Windows and Linux (#1386).
 
 - **After a reconnect, the tab on screen comes back first** — Reconnecting to
   a machine replays every pane's history over the one link, and every pane
