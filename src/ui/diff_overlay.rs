@@ -3273,6 +3273,7 @@ mod overlay_gpui_tests {
                 }],
             }],
             untracked: vec!["scratch.txt".into()],
+            untracked_lines: Vec::new(),
             untracked_total: 1,
             read_failed: false,
         }

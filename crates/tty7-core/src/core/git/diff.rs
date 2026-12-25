@@ -286,15 +286,25 @@ pub struct DiffSnapshot {
     pub branch: String,
     pub files: Vec<FileDiff>,
     pub untracked: Vec<String>,
+    pub untracked_lines: Vec<u32>,
     pub untracked_total: usize,
     pub read_failed: bool,
 }
 
 impl DiffSnapshot {
-    pub fn totals(&self) -> (u32, u32) {
-        self.files
+    pub fn untracked_added(&self) -> u32 {
+        self.untracked_lines
             .iter()
-            .fold((0, 0), |(a, r), f| (a + f.added, r + f.removed))
+            .copied()
+            .fold(0u32, u32::saturating_add)
+    }
+
+    pub fn totals(&self) -> (u32, u32) {
+        let (added, removed) = self
+            .files
+            .iter()
+            .fold((0u32, 0u32), |(a, r), f| (a + f.added, r + f.removed));
+        (added.saturating_add(self.untracked_added()), removed)
     }
 
     pub fn untracked_count(&self) -> usize {
@@ -317,6 +327,7 @@ impl DiffSnapshot {
                 None => {}
             }
         }
+        let added = added.saturating_add(self.untracked_added());
         let untracked_count = self.untracked_count();
         DiffStats {
             totals: (added, removed),
@@ -459,36 +470,22 @@ pub fn probe_diff(host: &dyn Host, root: &Path, req: &DiffRequest<'_>) -> Option
     };
 
     let mut untracked: Vec<String> = Vec::new();
+    let mut untracked_lines: Vec<u32> = Vec::new();
     let mut untracked_total = 0usize;
+    let mut untracked_ok = true;
     // A pathspec-limited request is answering "what changed in these files",
     // so a list of everything else in the tree would be noise.
-    let list_untracked = req.source.lists_untracked() && req.paths.is_empty();
-    let listed = list_untracked.then(|| {
-        host.git_lines(
-            root,
-            &[
-                "-c",
-                "core.quotePath=false",
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "--full-name",
-            ],
-            &mut |line| {
-                untracked_total += 1;
-                if untracked.len() < MAX_UNTRACKED {
-                    untracked.push(line.to_string());
-                }
-            },
-        )
-    });
-    let untracked_ok = match &listed {
-        Some(listed) => matches!(listed, Ok(Some(0))),
-        None => true,
-    };
-    if !untracked_ok {
-        untracked.clear();
-        untracked_total = 0;
+    if req.source.lists_untracked() && req.paths.is_empty() {
+        match git::list_untracked(host, &toplevel, MAX_UNTRACKED) {
+            Some((paths, total)) => {
+                untracked_lines = git::untracked_file_lines(host, &toplevel, &paths);
+                untracked = paths;
+                untracked_total = total;
+            }
+            None => {
+                untracked_ok = false;
+            }
+        }
     }
 
     Some(DiffSnapshot {
@@ -497,6 +494,7 @@ pub fn probe_diff(host: &dyn Host, root: &Path, req: &DiffRequest<'_>) -> Option
         branch,
         files,
         untracked,
+        untracked_lines,
         untracked_total,
         read_failed: !matches!(diffed, Ok(Some(0))) || !untracked_ok,
     })
@@ -1778,6 +1776,58 @@ index 1..2 100644
             "an untracked file is by definition not staged"
         );
         assert_eq!(probe(&*host, &dir).unwrap().untracked, ["fresh.txt"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untracked_line_counts_follow_head_and_worktree_but_not_staged() {
+        let Some(dir) = merge_repo("untracked-lines") else {
+            return;
+        };
+        let host = crate::host::local::LocalHost::new();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("fresh.txt"), "line 1\nline 2\nline 3").unwrap();
+        std::fs::write(dir.join("sub/other.txt"), "alpha\nbeta\n").unwrap();
+
+        let head = probe_diff(
+            &*host,
+            &dir.join("sub"),
+            &DiffRequest {
+                source: DiffSource::Head,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(head.untracked, ["fresh.txt", "sub/other.txt"]);
+        assert_eq!(head.untracked_lines, [3, 2]);
+        assert_eq!(head.totals(), (5, 0));
+        assert_eq!(head.stats().totals, (5, 0));
+
+        let worktree = probe_diff(
+            &*host,
+            &dir.join("sub"),
+            &DiffRequest {
+                source: DiffSource::Worktree,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(worktree.untracked_lines, [3, 2]);
+        assert_eq!(worktree.totals(), (5, 0));
+
+        let staged = probe_diff(
+            &*host,
+            &dir,
+            &DiffRequest {
+                source: DiffSource::Staged,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(staged.untracked.is_empty());
+        assert!(staged.untracked_lines.is_empty());
+        assert_eq!(staged.totals(), (0, 0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

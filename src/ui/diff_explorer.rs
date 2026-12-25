@@ -99,11 +99,11 @@ fn collect_changed_entries(snap: &DiffSnapshot) -> Vec<ChangedEntry<'_>> {
             removed: file.removed,
         });
     }
-    for path in &snap.untracked {
+    for (ix, path) in snap.untracked.iter().enumerate() {
         entries.push(ChangedEntry {
             path: path.as_str(),
             deco: DecoStatus::Untracked,
-            added: 0,
+            added: snap.untracked_lines.get(ix).copied().unwrap_or(0),
             removed: 0,
         });
     }
@@ -1372,5 +1372,22 @@ mod tests {
             app.exit_diff_explorer_for_tab(0, window, cx);
         });
         assert!(!app.read_with(&vcx, |app, cx| app.diff_explorer_active(cx)));
+    }
+
+    #[test]
+    fn collect_changed_entries_includes_untracked_line_counts() {
+        let mut snap = sample_snapshot(DiffSource::Head);
+        snap.untracked = vec!["notes.md".into(), "empty.txt".into()];
+        snap.untracked_lines = vec![12];
+        snap.untracked_total = 2;
+
+        let entries = collect_changed_entries(&snap);
+        let untracked: Vec<_> = entries
+            .iter()
+            .filter(|e| e.deco == DecoStatus::Untracked)
+            .map(|e| (e.path, e.added, e.removed))
+            .collect();
+        assert_eq!(untracked, vec![("notes.md", 12, 0), ("empty.txt", 0, 0)]);
+        assert_eq!(snap.stats().totals, (15, 1));
     }
 }

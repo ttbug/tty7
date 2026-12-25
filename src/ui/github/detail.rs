@@ -595,6 +595,7 @@ impl Tty7App {
                         .map(|f| f.to_file_diff(DiffBudget::default()))
                         .collect(),
                     untracked: Vec::new(),
+                    untracked_lines: Vec::new(),
                     untracked_total: 0,
                     read_failed: false,
                 });

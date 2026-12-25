@@ -77,11 +77,21 @@ pub fn probe_repo(host: &dyn Host, cwd: &Path) -> RepoProbe {
     let Some(branch) = branch.or_else(|| branch_name(host, cwd)) else {
         return RepoProbe::Failed;
     };
+    let counts = diff_numstat(host, &root).map(|(added, removed)| {
+        let untracked_added = list_untracked(host, &root, diff::MAX_UNTRACKED)
+            .map(|(paths, _)| {
+                untracked_file_lines(host, &root, &paths)
+                    .into_iter()
+                    .fold(0u32, u32::saturating_add)
+            })
+            .unwrap_or(0);
+        (added.saturating_add(untracked_added), removed)
+    });
     RepoProbe::Repo(RepoSnapshot {
         home,
         root,
         branch,
-        counts: diff_numstat(host, cwd),
+        counts,
     })
 }
 
@@ -230,6 +240,74 @@ pub fn default_base_branch(host: &dyn Host, cwd: &Path) -> Option<String> {
         }
     }
     None
+}
+
+pub(crate) const MAX_UNTRACKED_COUNT_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_UNTRACKED_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn list_untracked(
+    host: &dyn Host,
+    root: &Path,
+    cap: usize,
+) -> Option<(Vec<String>, usize)> {
+    let mut paths = Vec::new();
+    let mut total = 0usize;
+    let listed = host.git_lines(
+        root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+        ],
+        &mut |line| {
+            if line.is_empty() {
+                return;
+            }
+            total += 1;
+            if paths.len() < cap {
+                paths.push(line.to_string());
+            }
+        },
+    );
+    matches!(listed, Ok(Some(0))).then_some((paths, total))
+}
+
+pub(crate) fn count_text_lines(bytes: &[u8]) -> u32 {
+    if bytes.is_empty() || bytes[..bytes.len().min(8000)].contains(&0) {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let trailing = usize::from(*bytes.last().unwrap_or(&b'\n') != b'\n');
+    u32::try_from(newlines + trailing).unwrap_or(u32::MAX)
+}
+
+fn join_repo_rel(host: &dyn Host, root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|seg| !seg.is_empty())
+        .fold(root.to_path_buf(), |acc, seg| host.join(&acc, seg))
+}
+
+pub(crate) fn untracked_file_lines(host: &dyn Host, root: &Path, paths: &[String]) -> Vec<u32> {
+    let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
+    let mut counts = Vec::with_capacity(paths.len());
+    for rel in paths {
+        if budget == 0 || rel.ends_with('/') {
+            counts.push(0);
+            continue;
+        }
+        let max_bytes = MAX_UNTRACKED_COUNT_BYTES.min(budget);
+        match host.read_file(&join_repo_rel(host, root, rel), max_bytes) {
+            Ok(bytes) => {
+                budget = budget.saturating_sub(bytes.len() as u64);
+                counts.push(count_text_lines(&bytes));
+            }
+            Err(_) => counts.push(0),
+        }
+    }
+    counts
 }
 
 fn diff_numstat(host: &dyn Host, cwd: &Path) -> Option<(u32, u32)> {
@@ -953,6 +1031,60 @@ mod tests {
         assert!(git(&*host, &dir, &["checkout", "--quiet", "-b", "feature"]).is_some());
 
         assert_eq!(default_base_branch(&*host, &dir).as_deref(), Some("main"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_text_lines_handles_line_endings_and_binary() {
+        assert_eq!(count_text_lines(b""), 0);
+        assert_eq!(count_text_lines(b"one\n"), 1);
+        assert_eq!(count_text_lines(b"one"), 1);
+        assert_eq!(count_text_lines(b"one\ntwo\n"), 2);
+        assert_eq!(count_text_lines(b"one\ntwo"), 2);
+        assert_eq!(count_text_lines(b"one\r\ntwo\r\n"), 2);
+        assert_eq!(count_text_lines(b"one\r\ntwo"), 2);
+        assert_eq!(count_text_lines(b"\x89PNG\x00\x01\n"), 0);
+    }
+
+    #[test]
+    fn probe_repo_counts_untracked_text_files_and_matches_probe_diff() {
+        let host = h();
+        let dir = std::env::temp_dir().join(format!("tty7-untracked-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+        if git(&*host, &dir, &["init", "--quiet", "-b", "main"]).is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(super::test_support::pin_repo_config(&dir));
+        std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(dir.join("tracked.txt"), "base\n").unwrap();
+        let mut commit = super::test_support::PINS.to_vec();
+        commit.extend_from_slice(&["commit", "--quiet", "-m", "base"]);
+        assert!(git(&*host, &dir, &["add", "-A"]).is_some());
+        assert!(git(&*host, &dir, &commit).is_some());
+
+        // Tracked edit (+2, -1) + untracked root file (+3) + untracked sub file (+2) = (+7, -1).
+        std::fs::write(dir.join("tracked.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "a\nb\nc").unwrap();
+        std::fs::write(dir.join("sub/extra.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        std::fs::write(dir.join("blob.bin"), b"abc\x00def\nghi\n").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "x\ny\nz\n").unwrap();
+
+        let from_root = probe(&*host, &dir).expect("repo probe at root");
+        let from_sub = probe(&*host, &dir.join("sub")).expect("repo probe from subdir");
+        let diff_root = diff::probe_diff(&*host, &dir, &diff::DiffRequest::default())
+            .expect("diff probe at root");
+        let diff_sub = diff::probe_diff(&*host, &dir.join("sub"), &diff::DiffRequest::default())
+            .expect("diff probe from subdir");
+
+        assert_eq!(from_root.counts, Some((7, 1)));
+        assert_eq!(from_sub.counts, Some((7, 1)));
+        assert_eq!(diff_root.totals(), (7, 1));
+        assert_eq!(diff_sub.totals(), (7, 1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

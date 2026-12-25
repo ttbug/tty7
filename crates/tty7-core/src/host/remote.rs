@@ -1263,7 +1263,7 @@ mod tests {
                 ControlRequest::Git { cwd, args } => match (cwd.as_str(), args[0].as_str()) {
                     ("/repo", "rev-parse") => out(0, "/repo\n/repo/.git\n/repo/.git\n"),
                     ("/repo", "symbolic-ref") => out(0, "main\n"),
-                    ("/repo", _) => out(0, "3\t1\tsrc/main.rs\n"),
+                    ("/repo", "diff") => out(0, "3\t1\tsrc/main.rs\n"),
                     ("/plain", _) => out(128, ""),
                     ("/shim", _) => out(1, ""),
                     ("/gone", _) => {
@@ -1271,6 +1271,11 @@ mod tests {
                     }
                     _ => ControlReply::Err(WireError::new(WireErrorKind::ConnectionReset, "")),
                 },
+                ControlRequest::GitStream { cwd, args, .. }
+                    if cwd == "/repo" && args.iter().any(|a| a == "ls-files") =>
+                {
+                    ControlReply::Err(WireError::new(WireErrorKind::Other, "no untracked"))
+                }
                 ControlRequest::Stat { path } if path == "/gone" => {
                     ControlReply::Err(WireError::new(WireErrorKind::NotFound, "gone"))
                 }
