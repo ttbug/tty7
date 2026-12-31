@@ -437,6 +437,7 @@ mod tests {
             PaneRecord {
                 osc_title: Some("✳ fixing the switcher".into()),
                 agent: Some(AgentFacts {
+                    program_resume: None,
                     agent: CLIAgent::Claude,
                     session_id: None,
                     launch_argv: None,

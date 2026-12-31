@@ -521,6 +521,7 @@ pub struct TerminalView {
     last_agent_status: Option<crate::core::cli_agent::AgentStatus>,
     last_agent_turns: u64,
     last_agent_session: (Option<String>, Option<Vec<String>>),
+    last_program_resume: Option<crate::core::program_resume::ResumeState>,
     last_context_usage: Option<(u64, u64)>,
     agent_title: super::agent_title::AgentTitle,
     agent_turn_started: Option<std::time::Instant>,
@@ -2102,6 +2103,7 @@ impl TerminalView {
             last_agent_status: None,
             last_agent_turns: 0,
             last_agent_session: (None, None),
+            last_program_resume: None,
             last_context_usage: None,
             agent_title: super::agent_title::AgentTitle::default(),
             agent_turn_started: None,
@@ -4982,8 +4984,10 @@ impl TerminalView {
             session.as_ref().and_then(|s| s.session_id.clone()),
             session.as_ref().and_then(|s| s.launch_argv.clone()),
         );
-        if identity != self.last_agent_session {
+        let resume = session.as_ref().and_then(|s| s.program_resume.clone());
+        if identity != self.last_agent_session || resume != self.last_program_resume {
             self.last_agent_session = identity;
+            self.last_program_resume = resume;
             cx.emit(AgentSessionChanged);
         }
 
@@ -11842,6 +11846,7 @@ mod gpui_tests {
 
         let report = |status: AgentStatus, daemon: &mut Stream| {
             DaemonMsg::AgentStatus(Some(AgentSessionState {
+                program_resume: None,
                 status,
                 program_status: None,
                 message: None,
@@ -11903,6 +11908,7 @@ mod gpui_tests {
         }
 
         DaemonMsg::AgentStatus(Some(AgentSessionState {
+            program_resume: None,
             status: AgentStatus::Idle,
             program_status: None,
             message: None,
@@ -11952,6 +11958,39 @@ mod gpui_tests {
             1,
             "an unchanged session must not re-save on every poll"
         );
+
+        let mut state = window
+            .update(cx, |view, _, _| view.terminal.agent_session().unwrap())
+            .unwrap();
+        state.program_resume = Some(crate::core::program_resume::ResumeState::Cleared);
+        DaemonMsg::AgentStatus(Some(state))
+            .encode(&mut daemon)
+            .unwrap();
+        for _ in 0..200 {
+            if window
+                .update(cx, |view, _, _| {
+                    view.terminal
+                        .agent_session()
+                        .and_then(|s| s.program_resume)
+                        .is_some()
+                })
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+            .update(cx, |view, window, cx| {
+                view.poll_agent_status(false, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            saves.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a clear with the same session id must reach persistence too"
+        );
     }
 
     /// Report a session in `status` on `daemon` and wait for `pane` to see it.
@@ -11975,6 +12014,7 @@ mod gpui_tests {
         use crate::core::cli_agent::AgentSessionState;
 
         let state = AgentSessionState {
+            program_resume: None,
             status,
             program_status: None,
             message: None,
@@ -12464,6 +12504,7 @@ mod gpui_tests {
             .encode(&mut daemon)
             .unwrap();
         DaemonMsg::AgentStatus(Some(AgentSessionState {
+            program_resume: None,
             status: AgentStatus::Working,
             message: None,
             session_id: Some("sid-wt".into()),

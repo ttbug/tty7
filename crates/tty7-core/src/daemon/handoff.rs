@@ -97,6 +97,8 @@ struct PaneRecord {
     #[serde(default)]
     program_status: crate::core::program_status::Records,
     #[serde(default)]
+    program_resume: crate::core::program_resume::Tracker,
+    #[serde(default)]
     head_modes: Option<Vec<u8>>,
     /// Length of this pane's ring in the data section, which follows the
     /// manifest in pane order.
@@ -247,6 +249,7 @@ fn stage(panes: &[Carried], next_pane_id: u64) -> std::io::Result<std::fs::File>
             agent_argv: pane.agent_argv.clone(),
             agent_session: pane.agent_session.clone(),
             program_status: pane.program_status.clone(),
+            program_resume: pane.program_resume.clone(),
             head_modes: pane.head_modes.clone(),
             ring_len: encoded.len() as u32,
         });
@@ -383,6 +386,7 @@ pub fn adopt(fd: RawFd) -> Option<Adopted> {
             agent_argv: record.agent_argv,
             agent_session: record.agent_session,
             program_status: record.program_status,
+            program_resume: record.program_resume,
             head_modes: record.head_modes,
         });
     }
@@ -429,6 +433,7 @@ mod tests {
             agent_argv: None,
             agent_session: None,
             program_status: Default::default(),
+            program_resume: Default::default(),
             head_modes: None,
         }
     }
@@ -518,6 +523,24 @@ mod tests {
                 .program_status
                 .selected(CLIAgent::Codex)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn osc7577_credentials_and_clear_survive_the_anonymous_exec_handoff() {
+        let mut pane = carried(7577, 20, b"");
+        pane.program_resume = crate::core::program_resume::Tracker::new();
+        pane.program_resume.record = Some(crate::core::program_resume::ResumeState::Cleared);
+        let token = pane.program_resume.token().unwrap().to_string();
+        let staged = stage(&[pane], 4).unwrap();
+        let adopted = adopt(std::os::fd::IntoRawFd::into_raw_fd(staged)).unwrap();
+        assert_eq!(
+            adopted.panes[0].program_resume.token(),
+            Some(token.as_str())
+        );
+        assert_eq!(
+            adopted.panes[0].program_resume.record,
+            Some(crate::core::program_resume::ResumeState::Cleared)
         );
     }
 

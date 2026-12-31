@@ -2007,6 +2007,7 @@ mod tests {
             DaemonMsg::Agent(Some(crate::core::cli_agent::CLIAgent::Codex)),
             DaemonMsg::Agent(None),
             DaemonMsg::AgentStatus(Some(crate::core::cli_agent::AgentSessionState {
+                program_resume: None,
                 program_status: None,
                 status: crate::core::cli_agent::AgentStatus::Waiting,
                 message: Some("Claude needs your permission to use Bash".into()),

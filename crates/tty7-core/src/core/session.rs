@@ -31,6 +31,8 @@ pub enum SessionPane {
         agent_session_id: Option<String>,
         #[serde(default)]
         agent_launch_argv: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program_resume: Option<super::program_resume::ResumeState>,
     },
     Split {
         axis: SessionAxis,

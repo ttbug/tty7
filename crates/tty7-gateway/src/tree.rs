@@ -333,6 +333,7 @@ mod tests {
     fn live_agent_state_beats_the_persisted_one() {
         let mut rec = record(3, "node", None, "/src");
         rec.agent = Some(AgentFacts {
+            program_resume: None,
             agent: CLIAgent::Claude,
             session_id: None,
             launch_argv: None,

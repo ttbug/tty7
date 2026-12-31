@@ -774,7 +774,7 @@ pub(crate) fn recover_codex_sessions(
         let Some(agent) = pane.agent.as_mut() else {
             continue;
         };
-        if agent.session_id.is_some() || pane.ssh_spec.is_some() {
+        if agent.session_id.is_some() || pane.ssh_spec.is_some() || agent.program_resume.is_some() {
             continue;
         }
         let id = agent
@@ -2478,6 +2478,7 @@ mod tests {
         pane.cwd = Some("/work".into());
         pane.osc_title = Some("codex | tty7 | Ready | 01a22bfd-78c3-7360-8465-2811c...".into());
         pane.agent = Some(crate::core::machine::AgentFacts {
+            program_resume: None,
             agent: CLIAgent::Codex,
             session_id: None,
             launch_argv: Some(vec!["codex".into()]),
@@ -2653,6 +2654,7 @@ mod tests {
                 )
             });
             pane.agent = Some(crate::core::machine::AgentFacts {
+                program_resume: None,
                 agent: CLIAgent::Antigravity,
                 session_id: None,
                 launch_argv: Some(argv.into_iter().map(str::to_string).collect()),

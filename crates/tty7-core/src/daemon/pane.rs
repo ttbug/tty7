@@ -120,6 +120,7 @@ fn apply_shell_integration(
 }
 
 struct SpawnConfig {
+    program_resume: crate::core::program_resume::Tracker,
     cmd: CommandBuilder,
     initial_cwd: Option<PathBuf>,
     integration_dir: Option<PathBuf>,
@@ -181,8 +182,23 @@ fn build_spawn_config(
         args: c.args.clone(),
         args_are_tty7_defaults: c.args_are_tty7_defaults,
     });
-    let (cmd, integration_dir) = build_shell_command(configured, &initial_cwd, pane, workspace)?;
+    let (mut cmd, integration_dir) =
+        build_shell_command(configured, &initial_cwd, pane, workspace)?;
+    cmd.env_remove(crate::core::program_resume::TOKEN_ENV);
+    cmd.env_remove("PROGRAM_RESUME_TOKEN");
+    let program_resume = if cfg!(any(target_os = "macos", target_os = "linux"))
+        && workspace.is_none()
+        && remote.is_none()
+    {
+        crate::core::program_resume::Tracker::new()
+    } else {
+        crate::core::program_resume::Tracker::default()
+    };
+    if let Some(token) = program_resume.token() {
+        cmd.env(crate::core::program_resume::TOKEN_ENV, token);
+    }
     Ok(SpawnConfig {
+        program_resume,
         cmd,
         initial_cwd,
         integration_dir,
@@ -452,13 +468,20 @@ fn shell_env_path(
 const CAPABILITY_ENV: [&str; 2] = ["TERM", "COLORTERM"];
 
 fn names_capability_env(key: &str) -> bool {
-    CAPABILITY_ENV.iter().any(|cap| {
-        if cfg!(windows) {
-            key.eq_ignore_ascii_case(cap)
-        } else {
-            key == *cap
-        }
-    })
+    CAPABILITY_ENV
+        .iter()
+        .copied()
+        .chain([
+            crate::core::program_resume::TOKEN_ENV,
+            "PROGRAM_RESUME_TOKEN",
+        ])
+        .any(|cap| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case(cap)
+            } else {
+                key == cap
+            }
+        })
 }
 
 fn pane_environment(
@@ -767,6 +790,8 @@ struct SizeLease {
 }
 
 struct PaneState {
+    program_resume: crate::core::program_resume::Tracker,
+    resume_shell: Option<u32>,
     id: u64,
     ring: ReplayRing,
     subscriber: Option<Sender<DaemonMsg>>,
@@ -1440,6 +1465,7 @@ fn lift_out_of_band<'a>(
 /// carried across by hand or not at all. See `daemon::handoff`.
 #[cfg(unix)]
 pub struct Carried {
+    pub(crate) program_resume: crate::core::program_resume::Tracker,
     pub id: u64,
     pub owner: Option<String>,
     pub master_fd: std::os::fd::RawFd,
@@ -1880,6 +1906,8 @@ impl DaemonPane {
             },
             PaneState {
                 id,
+                program_resume: spawn.program_resume,
+                resume_shell: shell_pid,
                 ring,
                 subscriber: None,
                 subscriber_epoch: 0,
@@ -2040,6 +2068,7 @@ impl DaemonPane {
             .and_then(|master| master.as_raw_fd())?;
         let st = self.state.lock().unwrap();
         Some(Carried {
+            program_resume: st.program_resume.clone(),
             id: self.id,
             owner: self.owner.clone(),
             master_fd,
@@ -2109,6 +2138,8 @@ impl DaemonPane {
             },
             PaneState {
                 id: carried.id,
+                program_resume: carried.program_resume,
+                resume_shell: Some(shell_pid),
                 ring,
                 subscriber: None,
                 subscriber_epoch: 0,
@@ -2185,6 +2216,8 @@ impl DaemonPane {
         };
 
         let state = Arc::new(Mutex::new(PaneState {
+            program_resume: crate::core::program_resume::Tracker::default(),
+            resume_shell: None,
             id,
             ring: ReplayRing::new(size),
             subscriber: None,
@@ -2719,7 +2752,25 @@ impl DaemonPane {
 
     /// See [`expire_stale_agent`].
     pub fn expire_stale_agent(&self) {
-        expire_stale_agent(&mut self.state.lock().unwrap(), std::time::Instant::now());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        let before = observed_facts(&st);
+        expire_stale_agent(&mut st, std::time::Instant::now());
+        if st.program_resume.expire(
+            crate::core::program_resume::now(),
+            crate::core::program_resume::owner_started,
+        ) && st.agent == Some(crate::core::cli_agent::CLIAgent::Codex)
+        {
+            sync_program_resume(&mut st);
+        }
+        let after = observed_facts(&st);
+        let alive = st.alive;
+        drop(st);
+        if facts_changed(&before, &after) {
+            publish_facts(self.id, alive, after);
+        }
     }
 
     /// Apply an agent hook's report that came over the socket rather than
@@ -3713,9 +3764,32 @@ struct ObservedFacts {
     shell: Option<ShellSpec>,
 }
 
+fn sync_program_resume(st: &mut PaneState) {
+    use crate::core::program_resume::ResumeState;
+    let record = st.program_resume.record.clone();
+    if st.agent.is_none() && !matches!(record, Some(ResumeState::Ready(_))) {
+        return;
+    }
+    st.agent = Some(crate::core::cli_agent::CLIAgent::Codex);
+    let session = st.agent_session.get_or_insert_with(Default::default);
+    if let Some(ResumeState::Ready(record)) = &record {
+        session.session_id = record.session_id().map(str::to_string);
+        session.cwd = Some(record.cwd.clone());
+    }
+    session.program_resume = record;
+    notify(
+        st,
+        DaemonMsg::Agent(Some(crate::core::cli_agent::CLIAgent::Codex)),
+    );
+    notify(st, DaemonMsg::AgentStatus(st.agent_session.clone()));
+}
+
 fn observed_facts(st: &PaneState) -> ObservedFacts {
     let cwd = st.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
     let agent = st.agent.map(|agent| crate::core::machine::AgentFacts {
+        program_resume: (agent == crate::core::cli_agent::CLIAgent::Codex)
+            .then(|| st.program_resume.record.clone())
+            .flatten(),
         agent,
         session_id: st.agent_session.as_ref().and_then(|s| s.session_id.clone()),
         launch_argv: st
@@ -3769,6 +3843,7 @@ fn agent_facts_changed(
                 || a.session_id != b.session_id
                 || a.launch_argv != b.launch_argv
                 || a.status != b.status
+                || a.program_resume != b.program_resume
         }
         _ => true,
     }
@@ -3813,6 +3888,22 @@ fn apply_signals(st: &mut PaneState, signals: SniffSignals) {
         apply_agent_signals(st, std::mem::take(&mut hooks), None);
         match signal {
             AgentSignal::Hook(_) => unreachable!(),
+            AgentSignal::Resume(payload) => {
+                if st.remote.is_none()
+                    && st
+                        .agent
+                        .is_none_or(|agent| agent == crate::core::cli_agent::CLIAgent::Codex)
+                    && let Some(shell) = st.resume_shell
+                {
+                    if st.program_resume.accept(
+                        &payload,
+                        crate::core::program_resume::now(),
+                        |pid| crate::core::program_resume::local_owner(pid, shell),
+                    ) {
+                        sync_program_resume(st);
+                    }
+                }
+            }
             AgentSignal::Program(report) => apply_program_report(st, report),
             AgentSignal::Command => {
                 if !st.program_status.authoritative {
@@ -3967,6 +4058,13 @@ fn reset_program_instance(st: &mut PaneState) {
         st.agent_clock.generation = st.agent_clock.generation.wrapping_add(1);
         st.agent_clock.last_event = None;
         notify(st, DaemonMsg::AgentStatus(None));
+        // A prompt/command mark is not authenticated and cannot revoke an
+        // OSC 7577 registration or its explicit no-resume decision.
+        if st.agent == Some(crate::core::cli_agent::CLIAgent::Codex)
+            && st.program_resume.record.is_some()
+        {
+            sync_program_resume(st);
+        }
     }
 }
 
@@ -4659,6 +4757,7 @@ struct SniffSignals {
 
 enum AgentSignal {
     Hook(crate::core::cli_agent::AgentEvent),
+    Resume(Vec<u8>),
     Program(program_status::Report),
     Command,
     Prompt,
@@ -4677,7 +4776,9 @@ struct OscSniffer {
 impl OscSniffer {
     fn new() -> Self {
         Self {
-            tok: OscTokenizer::new(&[b"0", b"2", b"7", b"133", b"9", b"99", b"777", b"7501"]),
+            tok: OscTokenizer::new(&[
+                b"0", b"2", b"7", b"133", b"9", b"99", b"777", b"7501", b"7577",
+            ]),
             shell: ShellState::default(),
             title_life: crate::core::osc::TitleLifetime::default(),
             notes: crate::core::osc::Notifications::default(),
@@ -4723,6 +4824,10 @@ impl OscSniffer {
                 }
             } else if let Some(event) = crate::core::cli_agent::parse_agent_event(payload) {
                 signals.agent_events.push(AgentSignal::Hook(event));
+            } else if payload.starts_with(b"7577;") {
+                signals
+                    .agent_events
+                    .push(AgentSignal::Resume(payload.to_vec()));
             } else if payload == b"7501;?" {
                 signals.program_queries += 1;
             } else if let Some(report) = program_status::parse(payload) {
@@ -5222,6 +5327,94 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[test]
+    fn osc7577_sniffer_preserves_fragmented_reports_but_ignores_other_sequences() {
+        let mut sniffer = OscSniffer::new();
+        let wire = b"\x1b]7577;pid=10:time=100:clear=1:mac=test\x1b\\";
+        let mut reports = Vec::new();
+        for byte in wire {
+            for event in sniffer.feed(&[*byte]).agent_events {
+                if let AgentSignal::Resume(payload) = event {
+                    reports.push(payload);
+                }
+            }
+        }
+        assert_eq!(
+            reports,
+            vec![b"7577;pid=10:time=100:clear=1:mac=test".to_vec()]
+        );
+        assert!(
+            !sniffer
+                .feed(b"\x1b]7501;state=idle:id=root\x07\x1bc")
+                .agent_events
+                .iter()
+                .any(|e| matches!(e, AgentSignal::Resume(_)))
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn osc7577_real_pty_registers_switches_and_clears_a_codex_chat() {
+        use crate::core::program_resume::ResumeState;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let exe = bin.join("codex");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let pane = DaemonPane::spawn(
+            7577,
+            Some(cwd),
+            ws(80, 24),
+            Some(ShellSpec {
+                program: exe.to_str().unwrap().into(),
+                args: vec![
+                    "--exact".into(),
+                    "core::program_resume::tests::pty_reporter_child".into(),
+                    "--nocapture".into(),
+                ],
+                args_are_tty7_defaults: false,
+            }),
+            None,
+            None,
+            None,
+            false,
+            || {},
+        )
+        .unwrap();
+        let wait = |predicate: &dyn Fn(&ResumeState) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let state = pane.agent_state().and_then(|s| s.state.program_resume);
+                if state.as_ref().is_some_and(predicate) {
+                    return state.unwrap();
+                }
+                if std::time::Instant::now() >= deadline {
+                    pane.kill();
+                    panic!(
+                        "native reporter did not produce the expected OSC 7577 state: {state:?}"
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let first =
+            wait(&|s| matches!(s, ResumeState::Ready(r) if r.session_id().unwrap().ends_with('c')));
+        assert_eq!(
+            observed_facts(&pane.state.lock().unwrap())
+                .agent
+                .unwrap()
+                .program_resume,
+            Some(first)
+        );
+        pane.write_input(b"next\n");
+        wait(&|s| matches!(s, ResumeState::Ready(r) if r.session_id().unwrap().ends_with('d')));
+        pane.write_input(b"clear\n");
+        assert_eq!(wait(&|s| *s == ResumeState::Cleared), ResumeState::Cleared);
+        pane.kill();
     }
 
     #[test]
@@ -6834,6 +7027,8 @@ mod tests {
 
     fn test_state(alive: bool) -> PaneState {
         PaneState {
+            program_resume: crate::core::program_resume::Tracker::default(),
+            resume_shell: None,
             id: 0,
             ring: ReplayRing::new(ws(80, 24)),
             subscriber: None,
@@ -6868,6 +7063,36 @@ mod tests {
             st,
             sniffer.feed(format!("\x1b]7501;{body}\x1b\\").as_bytes()),
         );
+    }
+
+    #[test]
+    fn osc7577_clear_is_retained_when_an_unprotected_mark_resets_program_status() {
+        use crate::core::{
+            cli_agent::{AgentSessionState, CLIAgent},
+            program_resume::ResumeState,
+        };
+        let mut st = test_state(true);
+        st.agent = Some(CLIAgent::Codex);
+        st.program_resume.record = Some(ResumeState::Cleared);
+        st.program_status.authoritative = true;
+        st.agent_session = Some(AgentSessionState {
+            program_resume: Some(ResumeState::Cleared),
+            ..Default::default()
+        });
+        reset_program_instance(&mut st);
+        assert_eq!(
+            st.agent_session.and_then(|s| s.program_resume),
+            Some(ResumeState::Cleared)
+        );
+    }
+
+    #[test]
+    fn osc7577_final_clear_does_not_turn_a_plain_shell_back_into_codex() {
+        let mut st = test_state(true);
+        st.program_resume.record = Some(crate::core::program_resume::ResumeState::Cleared);
+        sync_program_resume(&mut st);
+        assert!(st.agent.is_none());
+        assert!(st.agent_session.is_none());
     }
 
     fn feed_hook(st: &mut PaneState, body: serde_json::Value) {
@@ -7582,6 +7807,7 @@ mod tests {
                     cwd: Some("/work/api".to_string()),
                     ssh_spec: None,
                     agent: Some(AgentFacts {
+                        program_resume: None,
                         agent: CLIAgent::Claude,
                         session_id: Some("sess-1".to_string()),
                         launch_argv: Some(vec!["claude".to_string()]),
@@ -7995,6 +8221,7 @@ mod tests {
             message: None,
             session_id: Some("sid".into()),
             program_status: None,
+            program_resume: None,
             launch_argv: None,
             rich: true,
             cwd: None,

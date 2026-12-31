@@ -1182,6 +1182,8 @@ pub enum AgentStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<super::program_resume::ResumeState>,
     #[serde(default = "AgentSessionState::default_status")]
     pub status: AgentStatus,
     /// The selected OSC 7501 record. `error` is retained here while the

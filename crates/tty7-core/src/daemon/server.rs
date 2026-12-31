@@ -125,10 +125,8 @@ impl crate::host::server::PaneDirectory for Registry {
     }
 }
 
-/// How often panes are checked for an agent turn that has gone silent past
-/// [`crate::daemon::pane::AGENT_STALE_AFTER`]. The threshold is half an hour,
-/// so being up to a minute late to notice costs nothing.
-const AGENT_STALE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Also expires OSC 7577 owners after their short shutdown grace period.
+const AGENT_STALE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The pane a Codex or jcode hook's report is about, found from the report
 /// itself — where a hook runs says nothing for an agent that runs its hooks in

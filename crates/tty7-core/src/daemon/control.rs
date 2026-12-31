@@ -1806,6 +1806,7 @@ mod tests {
                 pane_id: 9,
                 agent: Some(crate::core::cli_agent::CLIAgent::Claude),
                 state: crate::core::cli_agent::AgentSessionState {
+                    program_resume: None,
                     program_status: None,
                     status: crate::core::cli_agent::AgentStatus::Waiting,
                     message: Some("needs permission".into()),

@@ -442,6 +442,8 @@ impl PaneRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<super::program_resume::ResumeState>,
     pub agent: CLIAgent,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -2116,6 +2118,7 @@ mod tests {
         let id = "01a22bfd-78c3-7360-8465-2811cfec935c";
         let mut pane = PaneRecord::new(738);
         pane.agent = Some(AgentFacts {
+            program_resume: None,
             agent: CLIAgent::Codex,
             session_id: None,
             launch_argv: Some(vec!["codex".into(), "resume".into(), id.into()]),

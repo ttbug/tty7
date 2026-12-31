@@ -4622,6 +4622,7 @@ impl Tty7App {
                     &spawn.agent,
                     spawn.agent_session_id.as_deref(),
                     spawn.agent_launch_argv.as_deref(),
+                    spawn.program_resume.as_ref(),
                     view.read(cx),
                     cx,
                 )
@@ -4629,7 +4630,8 @@ impl Tty7App {
             })
             .flatten();
         if let Some(cmd) = resume {
-            view.read(cx).run_command_line(&cmd);
+            let protocol = pending.read(cx).spawn.program_resume.is_some();
+            run_agent_restore(view.clone(), cmd, protocol, cx);
         }
         let slot = PaneSlot::Ready(view.clone());
         replace_leaf_in(&mut self.tabs, slot_id, slot.clone());
@@ -11006,10 +11008,50 @@ fn tab_to_session(tab: &Tab, cx: &App) -> SessionTab {
     }
 }
 
+fn run_agent_restore(
+    view: Entity<TerminalView>,
+    command: String,
+    protocol: bool,
+    cx: &mut Context<Tty7App>,
+) {
+    if !protocol {
+        view.read(cx).run_command_line(&command);
+        return;
+    }
+    let view = view.downgrade();
+    cx.spawn(async move |_, cx| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting = view.read_with(cx, |view, _| {
+                if view.terminal.exited || view.remote_context().is_some() {
+                    return false;
+                }
+                if view.terminal.shell_active() && view.terminal.at_prompt() {
+                    view.run_command_line(&command);
+                    return false;
+                }
+                true
+            });
+            if !matches!(waiting, Ok(true)) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                log::warn!("Codex resume skipped: the local shell did not reach its first prompt");
+                return;
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(50))
+                .await;
+        }
+    })
+    .detach();
+}
+
 fn agent_resume_command(
     agent: &Option<crate::core::cli_agent::CLIAgent>,
     session_id: Option<&str>,
     launch_argv: Option<&[String]>,
+    program_resume: Option<&crate::core::program_resume::ResumeState>,
     view: &TerminalView,
     cx: &App,
 ) -> Option<String> {
@@ -11017,6 +11059,32 @@ fn agent_resume_command(
         return None;
     }
     let agent = agent.as_ref()?;
+    if *agent == crate::core::cli_agent::CLIAgent::Codex
+        && view.workspace().is_none()
+        && view.ssh_spec().is_none()
+        && view.remote_context().is_none()
+        && let Some(resume) = program_resume
+    {
+        let shell = pane_shell_program(view, cx)?;
+        let name = std::path::Path::new(&shell).file_name()?.to_str()?;
+        if !matches!(
+            name,
+            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "mksh" | "fish"
+        ) {
+            log::warn!("Codex resume skipped: the shell has no supported argument transport");
+            return None;
+        }
+        return match resume {
+            crate::core::program_resume::ResumeState::Cleared => None,
+            crate::core::program_resume::ResumeState::Ready(record) => {
+                std::env::current_exe().ok().and_then(|helper| {
+                    crate::core::program_resume::prepare(record, &helper)
+                        .map_err(|_| log::warn!("saved Codex resume record is no longer eligible"))
+                        .ok()
+                })
+            }
+        };
+    }
     let Some(session_id) = session_id else {
         log::info!(
             "{}'s pane had no captured session id; it comes back as a plain shell",
@@ -11060,6 +11128,7 @@ fn pane_to_session(pane: &Pane, cx: &App) -> SessionPane {
                 agent: spawn.agent,
                 agent_session_id: spawn.agent_session_id.clone(),
                 agent_launch_argv: spawn.agent_launch_argv.clone(),
+                program_resume: spawn.program_resume.clone(),
             }
         }
         Pane::Leaf(PaneSlot::Ready(view)) => {
@@ -11085,6 +11154,7 @@ fn pane_to_session(pane: &Pane, cx: &App) -> SessionPane {
                 agent: view.agent(),
                 agent_session_id: view.agent_session().and_then(|s| s.session_id),
                 agent_launch_argv: view.agent_session().and_then(|s| s.launch_argv),
+                program_resume: view.agent_session().and_then(|s| s.program_resume),
             }
         }
         Pane::Split {
@@ -11106,6 +11176,7 @@ fn pane_to_session(pane: &Pane, cx: &App) -> SessionPane {
             agent: None,
             agent_session_id: None,
             agent_launch_argv: None,
+            program_resume: None,
         },
     }
 }
@@ -11382,6 +11453,7 @@ fn session_to_pane(
             agent,
             agent_session_id,
             agent_launch_argv,
+            program_resume,
         } => {
             let same_daemon =
                 leaf_shares_the_window_daemon(workspace.is_some(), ssh_spec.is_some());
@@ -11437,10 +11509,11 @@ fn session_to_pane(
                         agent,
                         agent_session_id.as_deref(),
                         agent_launch_argv.as_deref(),
+                        program_resume.as_ref(),
                         terminal.read(cx),
                         cx,
                     ) {
-                        terminal.read(cx).run_command_line(&cmd);
+                        run_agent_restore(terminal.clone(), cmd, program_resume.is_some(), cx);
                     }
                 }
                 PaneSlot::Ready(_) => {}
@@ -11449,6 +11522,7 @@ fn session_to_pane(
                         pending.spawn.agent = *agent;
                         pending.spawn.agent_session_id = agent_session_id.clone();
                         pending.spawn.agent_launch_argv = agent_launch_argv.clone();
+                        pending.spawn.program_resume = program_resume.clone();
                     });
                 }
             }
@@ -11505,6 +11579,7 @@ pub(crate) fn new_terminal(
         agent: None,
         agent_session_id: None,
         agent_launch_argv: None,
+        program_resume: None,
         run_on_land: None,
         owner,
         font_size,
@@ -12986,6 +13061,7 @@ mod tests {
                         agent: Some(CLIAgent::Claude),
                         agent_session_id: Some("sid-abc".to_string()),
                         agent_launch_argv: Some(vec!["claude".to_string()]),
+                        program_resume: None,
                         run_on_land: None,
                         owner: None,
                         font_size: 14.0,
@@ -13356,6 +13432,128 @@ pub(crate) mod test_window {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+mod program_resume_gpui_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn osc7577_resume_waits_for_the_first_shell_prompt_and_runs_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::daemon::protocol::{ClientMsg, DaemonMsg};
+        let (app, mut vcx) = super::test_window::harness(cx);
+        let (view, mut daemon) = app.update_in(&mut vcx, |_, window, cx| {
+            let (view, daemon) = crate::terminal::view::quiet_test_pane(7577, window, cx);
+            run_agent_restore(view.clone(), "fixed-resume-helper".into(), true, cx);
+            (view, daemon)
+        });
+        daemon
+            .set_read_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
+        let inputs = |daemon: &mut crate::daemon::transport::Stream| {
+            let mut inputs = Vec::new();
+            while let Ok(message) = ClientMsg::read(daemon) {
+                if let ClientMsg::Input(bytes) = message {
+                    inputs.push(bytes);
+                }
+            }
+            inputs
+        };
+        vcx.run_until_parked();
+        assert!(
+            inputs(&mut daemon).is_empty(),
+            "startup input must not receive the command"
+        );
+        DaemonMsg::Prompt {
+            active: true,
+            at_prompt: true,
+            last_exit: None,
+        }
+        .encode(&mut daemon)
+        .unwrap();
+        for _ in 0..200 {
+            if view.read_with(&vcx, |view, _| view.terminal.at_prompt()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(50));
+        vcx.run_until_parked();
+        assert_eq!(inputs(&mut daemon), vec![b"fixed-resume-helper\r".to_vec()]);
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        vcx.run_until_parked();
+        assert!(
+            inputs(&mut daemon).is_empty(),
+            "a later prompt must not repeat the restore"
+        );
+    }
+
+    #[gpui::test]
+    fn osc7577_clear_overrides_saved_id_and_old_sessions_keep_their_fallback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, mut vcx) = super::test_window::harness(cx);
+        app.update_in(&mut vcx, |_, window, cx| {
+            let (view, _stream) = crate::terminal::view::quiet_test_pane(7577, window, cx);
+            let codex = Some(crate::core::cli_agent::CLIAgent::Codex);
+            let id = "01a22bfd-78c3-7360-8465-2811cfec935c";
+            let cleared = crate::core::program_resume::ResumeState::Cleared;
+            assert_eq!(
+                agent_resume_command(&codex, Some(id), None, None, view.read(cx), cx),
+                Some(format!("codex resume {id}"))
+            );
+            assert!(
+                agent_resume_command(&codex, Some(id), None, Some(&cleared), view.read(cx), cx)
+                    .is_none()
+            );
+            assert!(agent_resume_command(&codex, None, None, None, view.read(cx), cx).is_none());
+            let mut config = cx.global::<Config>().clone();
+            config.restore_agent_sessions = false;
+            cx.set_global(config);
+            assert!(
+                agent_resume_command(&codex, Some(id), None, None, view.read(cx), cx).is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn osc7577_clear_survives_connecting_pane_layout_roundtrip(cx: &mut gpui::TestAppContext) {
+        use crate::ui::pending_pane::{PendingPane, PendingSpawn};
+        let (app, mut vcx) = super::test_window::harness(cx);
+        app.update_in(&mut vcx, |_, _, cx| {
+            let cleared = crate::core::program_resume::ResumeState::Cleared;
+            let pending = cx.new(|cx| {
+                PendingPane::new(
+                    "local",
+                    PendingSpawn {
+                        workspace: None,
+                        working_directory: None,
+                        restore_pane: Some(7577),
+                        shell: None,
+                        agent: Some(crate::core::cli_agent::CLIAgent::Codex),
+                        agent_session_id: Some("old".into()),
+                        agent_launch_argv: None,
+                        program_resume: Some(cleared.clone()),
+                        run_on_land: None,
+                        owner: None,
+                        font_size: 14.,
+                    },
+                    cx,
+                )
+            });
+            let layout = pane_to_session(&Pane::leaf(PaneSlot::Connecting(pending)), cx);
+            let json = serde_json::to_string(&layout).unwrap();
+            let restored: SessionPane = serde_json::from_str(&json).unwrap();
+            let SessionPane::Leaf { program_resume, .. } = restored else {
+                panic!("leaf")
+            };
+            assert_eq!(program_resume, Some(cleared));
+        });
     }
 }
 
@@ -15272,6 +15470,7 @@ mod tab_focus_memory_tests {
                     agent: None,
                     agent_session_id: None,
                     agent_launch_argv: None,
+                    program_resume: None,
                     run_on_land: None,
                     owner: None,
                     font_size: 14.,

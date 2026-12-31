@@ -588,6 +588,21 @@ fn handle_external_opens(urls: Vec<String>, cx: &mut App) {
 
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == crate::core::program_resume::EXEC_FLAG)
+    {
+        let result = args
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .ok_or_else(|| std::io::Error::other("missing resume ticket"))
+            .and_then(crate::core::program_resume::execute_ticket);
+        if let Err(error) = result {
+            eprintln!("tty7: program resume failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     {
         if args.first().map(std::ffi::OsString::as_os_str)
             == Some(std::ffi::OsStr::new("agent-hook"))

@@ -416,6 +416,7 @@ fn desired_node_from_session(layout: &SessionPane, remote_window: bool) -> Optio
             agent,
             agent_session_id,
             agent_launch_argv,
+            program_resume,
         } => {
             let pane = (*pane_id)?;
             if remote_window && ssh_spec.is_some() {
@@ -428,6 +429,7 @@ fn desired_node_from_session(layout: &SessionPane, remote_window: bool) -> Optio
                     cwd: cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     ssh_spec: ssh_spec.clone(),
                     agent: agent.map(|agent| AgentFacts {
+                        program_resume: program_resume.clone(),
                         agent,
                         session_id: agent_session_id.clone(),
                         launch_argv: agent_launch_argv.clone(),
@@ -477,6 +479,7 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
             let agent = view.agent().map(|agent| {
                 let session = view.agent_session();
                 AgentFacts {
+                    program_resume: session.as_ref().and_then(|s| s.program_resume.clone()),
                     agent,
                     session_id: session.as_ref().and_then(|s| s.session_id.clone()),
                     launch_argv: session.as_ref().and_then(|s| s.launch_argv.clone()),
@@ -504,6 +507,7 @@ fn desired_node(pane: &Pane, remote_window: bool, cx: &App) -> Option<DesiredNod
             let spawn = &pending.read(cx).spawn;
             let pane = spawn.restore_pane?;
             let agent = spawn.agent.map(|agent| AgentFacts {
+                program_resume: spawn.program_resume.clone(),
                 agent,
                 session_id: spawn.agent_session_id.clone(),
                 launch_argv: spawn.agent_launch_argv.clone(),
@@ -2166,6 +2170,7 @@ fn session_pane_from_node(node: &PaneNode, panes: &[PaneRecord]) -> SessionPane 
                 agent: agent.as_ref().map(|a| a.agent),
                 agent_session_id: agent.as_ref().and_then(|a| a.session_id.clone()),
                 agent_launch_argv: agent.as_ref().and_then(|a| a.launch_argv.clone()),
+                program_resume: agent.as_ref().and_then(|a| a.program_resume.clone()),
             }
         }
         PaneNode::Split { axis, ratio, a, b } => SessionPane::Split {
@@ -3550,6 +3555,7 @@ mod tests {
         let mut agent_pane = PaneRecord::new(8);
         agent_pane.cwd = Some("/repo".into());
         agent_pane.agent = Some(AgentFacts {
+            program_resume: None,
             agent: crate::core::cli_agent::CLIAgent::Claude,
             session_id: Some("abc".into()),
             launch_argv: None,
@@ -5896,6 +5902,7 @@ mod tests {
                 cwd: Some("/work/api".into()),
                 live: false,
                 agent: Some(AgentFacts {
+                    program_resume: None,
                     agent: CLIAgent::Claude,
                     session_id: Some("sid".into()),
                     launch_argv: Some(vec!["claude".into()]),
@@ -6178,6 +6185,7 @@ mod tests {
             agent: Some(crate::core::cli_agent::CLIAgent::Claude),
             agent_session_id: Some(format!("sess-{pane}")),
             agent_launch_argv: None,
+            program_resume: None,
         };
         let layout = SessionPane::Split {
             axis: SessionAxis::Horizontal,
@@ -6216,6 +6224,7 @@ mod tests {
                 agent: None,
                 agent_session_id: None,
                 agent_launch_argv: None,
+                program_resume: None,
             }),
         };
         assert_eq!(

@@ -4128,6 +4128,7 @@ mod tests {
             .expect("test pane exists");
         pane.live = true;
         pane.agent = Some(AgentFacts {
+            program_resume: None,
             agent,
             session_id: None,
             launch_argv: None,
