@@ -1329,7 +1329,6 @@ pub fn translate_ru(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeRenameFailed => "Не удалось переименовать {name}",
         L10nKey::FileTreeDownloadFailed => "Не удалось скачать {name}",
         L10nKey::FileTreeDownloaded => "Скачано в {path}",
-        L10nKey::FileTreeDownloadTooLarge => "Больше {limit} МБ. Скачайте через scp или rsync.",
         L10nKey::FileTreeContextOpen => "Открыть",
         L10nKey::FileTreeContextCdHere => "Перейти сюда (cd)",
         L10nKey::FileTreeContextPinAsGroup => "Закрепить как группу",

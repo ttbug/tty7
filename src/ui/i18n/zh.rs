@@ -1142,7 +1142,6 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::FileTreeRenameFailed => "无法重命名 {name}",
         L10nKey::FileTreeDownloadFailed => "无法下载 {name}",
         L10nKey::FileTreeDownloaded => "已下载到 {path}",
-        L10nKey::FileTreeDownloadTooLarge => "超过 {limit} MB，请改用 scp 或 rsync 下载。",
         L10nKey::FileTreeContextOpen => "打开",
         L10nKey::FileTreeContextCdHere => "cd 到此处",
         L10nKey::FileTreeContextPinAsGroup => "固定为分组",

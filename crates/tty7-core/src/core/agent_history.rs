@@ -54,6 +54,62 @@ pub struct SessionKey {
     pub id: String,
 }
 
+// Cache locations, not titles: renames and appended transcript records must
+// still be read. The roots are part of the key so different configurations
+// never share a session's file.
+fn title_session(roots: &Roots, key: &SessionKey) -> Option<PastSession> {
+    static PATHS: LazyLock<Mutex<HashMap<(PathBuf, String), PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let root = match key.agent {
+        CLIAgent::Codex => &roots.codex,
+        CLIAgent::Claude => &roots.claude,
+        _ => return None,
+    };
+    let cache_key = (root.clone(), session_key(key.agent, &key.id));
+    let mut paths = PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = paths.get(&cache_key)
+        && let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+        && let Some(session) =
+            read(&found(key.agent, path.clone(), &meta)).filter(|s| s.id == key.id)
+    {
+        return Some(session);
+    }
+    paths.remove(&cache_key);
+    let mut files = match key.agent {
+        CLIAgent::Codex => codex_files(root),
+        _ => claude_files(&root.join("projects"), key.agent),
+    };
+    let stem = if key.agent == CLIAgent::Codex {
+        format!("-{}", key.id)
+    } else {
+        key.id.clone()
+    };
+    files.retain(|f| {
+        f.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| {
+                if key.agent == CLIAgent::Codex {
+                    s.ends_with(&stem)
+                } else {
+                    s == stem
+                }
+            })
+    });
+    files.sort_by_key(|f| std::cmp::Reverse(f.modified));
+    let (file, session) = files.into_iter().find_map(|file| {
+        read(&file)
+            .filter(|s| s.id == key.id)
+            .map(|session| (file, session))
+    })?;
+    if paths.len() >= MAX_SESSIONS {
+        paths.clear();
+    }
+    paths.insert(cache_key, file.path.clone());
+    Some(session)
+}
+
 /// Read a live session's name without the recent-history list's size limit.
 pub fn session_title(roots: &Roots, key: &SessionKey) -> Option<String> {
     if key.id.trim().is_empty() {
@@ -62,31 +118,14 @@ pub fn session_title(roots: &Roots, key: &SessionKey) -> Option<String> {
     let title = match key.agent {
         CLIAgent::Codex => {
             if let Some(title) = codex_thread_names(&roots.codex)
-                .remove(&key.id)
+                .get(&key.id)
                 .filter(|title| !title.trim().is_empty())
             {
                 return Some(title.trim().to_string());
             }
-            let suffix = format!("-{}", key.id);
-            codex_files(&roots.codex)
-                .into_iter()
-                .filter(|file| {
-                    file.path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.ends_with(&suffix))
-                })
-                .find_map(|file| read(&file).filter(|s| s.id == key.id))?
-                .title
+            title_session(roots, key)?.title
         }
-        CLIAgent::Claude => {
-            let mut files = claude_files(&roots.claude.join("projects"), CLIAgent::Claude);
-            files.retain(|file| {
-                file.path.file_stem().and_then(|s| s.to_str()) == Some(key.id.as_str())
-            });
-            files.sort_by_key(|file| std::cmp::Reverse(file.modified));
-            files.into_iter().find_map(|file| read(&file))?.title
-        }
+        CLIAgent::Claude => title_session(roots, key)?.title,
         CLIAgent::OpenCode => opencode_dbs(roots).into_iter().find_map(|db| {
             let conn = open_read_only(&db)?;
             let title = conn
@@ -1603,17 +1642,71 @@ fn codex_files(codex_home: &Path) -> Vec<Found> {
 
 /// `session_index.jsonl`: one `{id, thread_name}` line per naming, the
 /// last one for an id being its name now.
-fn codex_thread_names(codex_home: &Path) -> HashMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(codex_home.join("session_index.jsonl")) else {
-        return HashMap::new();
+fn codex_thread_names(codex_home: &Path) -> std::sync::Arc<HashMap<String, String>> {
+    type Index = (u64, SystemTime, std::sync::Arc<HashMap<String, String>>);
+    static INDEXES: LazyLock<Mutex<HashMap<PathBuf, Index>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let path = codex_home.join("session_index.jsonl");
+    let mut indexes = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(meta) = std::fs::metadata(&path) else {
+        indexes.remove(&path);
+        return Default::default();
     };
-    records(&text)
+    let stamp = (meta.len(), meta.modified().unwrap_or(UNIX_EPOCH));
+    if let Some((len, modified, names)) = indexes.get(&path)
+        && (*len, *modified) == stamp
+    {
+        return names.clone();
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Default::default();
+    };
+    let names: HashMap<String, String> = records(&text)
         .filter_map(|r| {
             let id = str_field(&r, "id")?.to_string();
             let name = str_field(&r, "thread_name")?.to_string();
             Some((id, name))
         })
-        .collect()
+        .collect();
+    if indexes.len() >= 16 {
+        indexes.clear();
+    }
+    let names = std::sync::Arc::new(names);
+    indexes.insert(path, (stamp.0, stamp.1, names.clone()));
+    names
+}
+
+#[cfg(test)]
+mod index_cache_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_index_is_shared_and_append_delete_recreate_invalidate_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session_index.jsonl");
+        std::fs::write(&path, "{\"id\":\"a\",\"thread_name\":\"first\"}\n").unwrap();
+        let first = codex_thread_names(dir.path());
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &codex_thread_names(dir.path())
+        ));
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+            "{{\"id\":\"a\",\"thread_name\":\"renamed\"}}"
+        )
+        .unwrap();
+        assert_eq!(codex_thread_names(dir.path())["a"], "renamed");
+        std::fs::remove_file(&path).unwrap();
+        assert!(codex_thread_names(dir.path()).is_empty());
+        std::fs::write(&path, "{\"id\":\"b\",\"thread_name\":\"other\"}\n").unwrap();
+        let next = codex_thread_names(dir.path());
+        assert!(!next.contains_key("a"));
+        assert_eq!(next["b"], "other");
+    }
 }
 
 /// How far into a rollout the first prompt is looked for. The first record

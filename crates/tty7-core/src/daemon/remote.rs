@@ -101,29 +101,7 @@ pub(crate) fn parse_ssh_invocation(argv: &[String]) -> Option<SshInvocation> {
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn option_takes_value(flag: char) -> bool {
-    matches!(
-        flag,
-        'B' | 'b'
-            | 'c'
-            | 'D'
-            | 'E'
-            | 'e'
-            | 'F'
-            | 'I'
-            | 'i'
-            | 'J'
-            | 'L'
-            | 'l'
-            | 'm'
-            | 'O'
-            | 'o'
-            | 'p'
-            | 'Q'
-            | 'R'
-            | 'S'
-            | 'W'
-            | 'w'
-    )
+    crate::daemon::protocol::ssh_option_takes_value(flag)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

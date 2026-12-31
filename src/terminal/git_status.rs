@@ -1,3 +1,4 @@
+use gpui::BorrowAppContext as _;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -32,6 +33,8 @@ pub struct GitStatusCache {
     status: ByHost<PathBuf, GitStatus>,
     probes: InFlight<(HostId, PathBuf)>,
     last_probe: ByHost<PathBuf, Instant>,
+    probe_keys: std::collections::HashMap<(HostId, PathBuf), PathBuf>,
+    epochs: std::collections::HashMap<HostId, u64>,
 }
 
 impl gpui::Global for GitStatusCache {}
@@ -65,15 +68,21 @@ impl GitStatusCache {
     /// Forget a machine we have stopped talking to, so a reconnect starts from
     /// nothing rather than from whatever it looked like on the way down.
     pub fn clear_host(&mut self, host: HostId) {
+        *self.epochs.entry(host).or_default() += 1;
         self.roots.clear_host(host);
         self.homes.clear_host(host);
         self.status.clear_host(host);
         self.last_probe.clear_host(host);
+        self.probes.retain(|(held, _)| *held != host);
+        self.probe_keys.retain(|(held, _), _| *held != host);
     }
 
     pub fn begin_probe(&mut self, host: HostId, cwd: &Path) -> bool {
-        let key = (host, key(host, cwd).into_owned());
+        let cwd = key(host, cwd).into_owned();
+        let root = self.throttle_key(host, &cwd).to_path_buf();
+        let key = (host, root.clone());
         if self.probes.begin(key.clone()) {
+            self.probe_keys.insert((host, cwd), root);
             true
         } else {
             self.probes.invalidate(&key);
@@ -92,8 +101,10 @@ impl GitStatusCache {
         }
         let cwd = key(host, cwd);
         let throttle = self.throttle_key(host, &cwd).to_path_buf();
-        self.last_probe.insert(host, throttle, Instant::now());
-        self.probes.begin((host, cwd.into_owned()));
+        self.last_probe
+            .insert(host, throttle.clone(), Instant::now());
+        self.probes.begin((host, throttle.clone()));
+        self.probe_keys.insert((host, cwd.into_owned()), throttle);
         true
     }
 
@@ -106,7 +117,10 @@ impl GitStatusCache {
     /// three times a second to be told no.
     pub fn probe_due(&self, host: HostId, cwd: &Path, min_interval: Duration) -> bool {
         let cwd = key(host, cwd);
-        if self.probes.is_pending(&(host, cwd.to_path_buf())) {
+        if self
+            .probes
+            .is_pending(&(host, self.throttle_key(host, &cwd).to_path_buf()))
+        {
             return false;
         }
         !self
@@ -199,7 +213,11 @@ impl GitStatusCache {
             home: key(host, &snap.home).into_owned(),
             ..snap
         });
-        let rerun = !self.probes.finish(&(host, cwd.to_path_buf()));
+        let probe_key = self
+            .probe_keys
+            .remove(&(host, cwd.to_path_buf()))
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let rerun = !self.probes.finish(&(host, probe_key));
         let throttle = match &snapshot {
             Some(snap) => snap.root.clone(),
             // A negative result removes the cwd-to-root mapping below, so
@@ -244,16 +262,81 @@ impl GitStatusCache {
     /// instead of dropping into Ungrouped on a `git` that did not run.
     pub fn fail_probe(&mut self, host: HostId, cwd: &Path) -> bool {
         let cwd = key(host, cwd);
-        let rerun = !self.probes.finish(&(host, cwd.to_path_buf()));
+        let probe_key = self
+            .probe_keys
+            .remove(&(host, cwd.to_path_buf()))
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let rerun = !self.probes.finish(&(host, probe_key));
         let throttle = self.throttle_key(host, &cwd).to_path_buf();
         self.last_probe.insert(host, throttle, Instant::now());
         rerun
     }
 }
 
+/// A shared repo probe outlives the pane that requested it. A queued edge
+/// must still land when that pane navigates away or closes.
+pub(crate) fn run_probe(
+    host: crate::ui::host_ops::SharedHost,
+    id: HostId,
+    cwd: PathBuf,
+    cx: &mut gpui::App,
+) {
+    let epoch = cx
+        .default_global::<GitStatusCache>()
+        .epochs
+        .get(&id)
+        .copied()
+        .unwrap_or(0);
+    let probe_cwd = cwd.clone();
+    let again = host.clone();
+    crate::ui::host_ops::HostOps::run_detached(
+        host,
+        cx,
+        move |h| probe_repo(h, &probe_cwd),
+        move |cx, result| {
+            let rerun = cx.update_global::<GitStatusCache, _>(|cache, _| {
+                if cache.epochs.get(&id).copied().unwrap_or(0) != epoch {
+                    return false;
+                }
+                match result {
+                    RepoProbe::Repo(snap) => cache.finish_probe(id, &cwd, Some(snap)),
+                    RepoProbe::NotARepo => cache.finish_probe(id, &cwd, None),
+                    RepoProbe::Failed => cache.fail_probe(id, &cwd),
+                }
+            });
+            if rerun
+                && again.is_connected()
+                && cx.default_global::<GitStatusCache>().begin_probe(id, &cwd)
+            {
+                run_probe(again, id, cwd, cx);
+            }
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_directories_share_an_inflight_probe_and_keep_one_rerun() {
+        let mut cache = GitStatusCache::default();
+        let a = Path::new("/repo/src");
+        let b = Path::new("/repo/docs");
+        for cwd in [a, b] {
+            cache.finish_probe(L, cwd, Some(snap("/repo", "main", Some((0, 0)))));
+        }
+        assert!(cache.begin_probe(L, a));
+        assert!(!cache.begin_probe(L, b));
+        assert!(!cache.probe_due(L, b, Duration::ZERO));
+        assert!(cache.finish_probe(L, a, Some(snap("/repo", "main", Some((1, 0))))));
+        assert!(cache.begin_probe(L, a));
+        assert!(!cache.finish_probe(L, a, Some(snap("/repo", "main", Some((2, 0))))));
+        assert_eq!(cache.status_for(L, b).unwrap().added, 2);
+        assert!(cache.begin_probe(L, a));
+        cache.clear_host(L);
+        assert!(cache.begin_probe(L, a));
+    }
 
     const L: HostId = HostId::LOCAL;
 

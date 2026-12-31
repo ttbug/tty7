@@ -291,6 +291,15 @@ fn join_repo_rel(host: &dyn Host, root: &Path, rel: &str) -> PathBuf {
 }
 
 pub(crate) fn untracked_file_lines(host: &dyn Host, root: &Path, paths: &[String]) -> Vec<u32> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    if let Some(result) = host.untracked_lines(root, paths) {
+        return result
+            .ok()
+            .filter(|counts| counts.len() == paths.len())
+            .unwrap_or_else(|| vec![0; paths.len()]);
+    }
     let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
     let mut counts = Vec::with_capacity(paths.len());
     for rel in paths {

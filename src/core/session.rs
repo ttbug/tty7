@@ -6,6 +6,111 @@ pub use tty7_core::host::HostId;
 
 pub struct WorkspaceStore {
     views: WindowViews,
+    writer: ViewWriter,
+}
+
+#[derive(Default)]
+struct PendingViews {
+    latest: Option<WindowViews>,
+    submitted: u64,
+    saved: u64,
+    closed: bool,
+}
+
+struct ViewWriter(std::sync::Arc<(std::sync::Mutex<PendingViews>, std::sync::Condvar)>);
+
+impl ViewWriter {
+    fn new(mut save: impl FnMut(WindowViews) + Send + 'static) -> Self {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(PendingViews::default()),
+            std::sync::Condvar::new(),
+        ));
+        let worker = shared.clone();
+        std::thread::Builder::new()
+            .name("tty7-view-save".into())
+            .spawn(move || {
+                let (lock, wake) = &*worker;
+                loop {
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while state.latest.is_none() && !state.closed {
+                        state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let Some(snapshot) = state.latest.take() else {
+                        return;
+                    };
+                    let generation = state.submitted;
+                    drop(state);
+                    save(snapshot);
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.saved = generation;
+                    wake.notify_all();
+                }
+            })
+            .expect("spawn view persistence worker");
+        Self(shared)
+    }
+
+    fn save(&self, views: &WindowViews) {
+        let (lock, wake) = &*self.0;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.latest = Some(views.clone());
+        state.submitted += 1;
+        wake.notify_all();
+    }
+
+    fn flush(&self) {
+        let (lock, wake) = &*self.0;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let target = state.submitted;
+        while state.saved < target {
+            state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for ViewWriter {
+    fn drop(&mut self) {
+        self.flush();
+        let (lock, wake) = &*self.0;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        wake.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn queued_snapshots_coalesce_and_flush_waits_for_the_newest() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+        let mut first = true;
+        let writer = ViewWriter::new(move |views| {
+            if first {
+                first = false;
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+            saved_tx.send(views.active).unwrap();
+        });
+        writer.save(&WindowViews::default());
+        started_rx.recv().unwrap();
+        let newest = WorkspaceId::new();
+        for _ in 0..20 {
+            writer.save(&WindowViews::default());
+        }
+        let mut final_views = WindowViews::default();
+        final_views.active = Some(newest);
+        writer.save(&final_views);
+        release_tx.send(()).unwrap();
+        writer.flush();
+        assert_eq!(
+            saved_rx.try_iter().collect::<Vec<_>>(),
+            vec![None, Some(newest)]
+        );
+    }
 }
 
 impl gpui::Global for WorkspaceStore {}
@@ -13,12 +118,24 @@ impl gpui::Global for WorkspaceStore {}
 impl WorkspaceStore {
     pub fn init(cx: &mut gpui::App) {
         let views = WindowViews::load().unwrap_or_default();
-        cx.set_global(Self { views });
+        cx.set_global(Self {
+            views,
+            writer: ViewWriter::new(|views| views.save()),
+        });
     }
 
     #[cfg(test)]
     pub fn install_for_test(cx: &mut gpui::App, views: WindowViews) {
-        cx.set_global(Self { views });
+        cx.set_global(Self {
+            views,
+            writer: ViewWriter::new(|views| views.save()),
+        });
+    }
+
+    pub fn flush(cx: &gpui::App) {
+        if let Some(store) = cx.try_global::<Self>() {
+            store.writer.flush();
+        }
     }
 
     pub fn all(cx: &gpui::App) -> &WindowViews {
@@ -67,7 +184,7 @@ impl WorkspaceStore {
         view.touch();
         let claimed = view.id;
         store.views.active = Some(claimed);
-        store.views.save();
+        store.writer.save(&store.views);
         claimed
     }
 
@@ -90,7 +207,7 @@ impl WorkspaceStore {
             view.label = Some(label);
             view.subject = subject;
         }
-        store.views.save();
+        store.writer.save(&store.views);
     }
 
     pub fn focus(cx: &mut gpui::App, id: WorkspaceId) {
@@ -101,7 +218,7 @@ impl WorkspaceStore {
             view.touch();
         }
         store.views.active = Some(id);
-        store.views.save();
+        store.writer.save(&store.views);
         crate::ui::tree_sync::fire_workspace_op(cx, id, |ws| {
             tty7_core::daemon::control::ControlRequest::WorkspaceTouch { workspace: ws }
         });
@@ -123,7 +240,7 @@ impl WorkspaceStore {
             }
         }
         store.views.active = Some(keep);
-        store.views.save();
+        store.writer.save(&store.views);
         if reattaching {
             log::info!("launch: no window was open at quit; reattaching the last one closed");
         } else if detached > 0 {
@@ -147,7 +264,7 @@ impl WorkspaceStore {
                 view.subject = subject;
             }
         }
-        store.views.save();
+        store.writer.save(&store.views);
     }
 
     pub fn remove(cx: &mut gpui::App, id: WorkspaceId) {
@@ -158,7 +275,7 @@ impl WorkspaceStore {
         if store.views.active == Some(id) {
             store.views.active = None;
         }
-        store.views.save();
+        store.writer.save(&store.views);
     }
 
     /// Note that `agent` ran in workspace `id` (see `WindowView::seen_agents`).
@@ -175,7 +292,7 @@ impl WorkspaceStore {
             .get_mut(id)
             .is_some_and(|view| view.saw_agent(agent.slug()))
         {
-            store.views.save();
+            store.writer.save(&store.views);
         }
     }
 
@@ -201,7 +318,7 @@ impl WorkspaceStore {
             && view.handoff_chains != chains
         {
             view.handoff_chains = chains;
-            store.views.save();
+            store.writer.save(&store.views);
         }
     }
 
@@ -227,7 +344,7 @@ impl WorkspaceStore {
             && view.review_links != links
         {
             view.review_links = links;
-            store.views.save();
+            store.writer.save(&store.views);
         }
     }
 
@@ -283,7 +400,7 @@ impl WorkspaceStore {
         // else's listing and becomes this client's own — numbered after the
         // ones it already had (#760).
         store.views.mark_claimed(id);
-        store.views.save();
+        store.writer.save(&store.views);
         id
     }
 
@@ -345,7 +462,7 @@ impl WorkspaceStore {
             };
             &host.target != target || w.open || listed.contains(&host.workspace)
         });
-        store.views.save();
+        store.writer.save(&store.views);
     }
 }
 

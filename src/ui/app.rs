@@ -1995,6 +1995,7 @@ impl Tty7App {
         .detach();
         cx.on_app_quit(|app, cx| {
             app.save_session(cx);
+            WorkspaceStore::flush(cx);
             crate::core::window_state::WindowState::from_bounds(app.window_bounds).save();
             async move {}
         })

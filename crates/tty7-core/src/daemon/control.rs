@@ -158,6 +158,7 @@ pub mod feature {
     /// request, and sending it would take the link down, so a client asks for
     /// the name first and tells the user the server needs updating instead.
     pub const CONTENT_SEARCH: &str = "content-search";
+    pub const UNTRACKED_LINES: &str = "untracked-lines";
     /// The peer keeps each workspace's recently closed tabs in its tree and
     /// answers [`ControlRequest::TabCloseRemembered`] and
     /// [`ControlRequest::TabReopen`] (#1021). Like [`TAB_HIBERNATE`] it needs
@@ -199,6 +200,10 @@ pub enum ControlRequest {
     ReadFile {
         path: String,
         max_bytes: u64,
+    },
+    UntrackedLines {
+        root: String,
+        paths: Vec<String>,
     },
     Search {
         roots: Vec<String>,
@@ -507,7 +512,7 @@ impl ControlRequest {
             // between asks would only stack up requests behind a peer that has
             // stopped answering.
             | PaneProcs { .. } => Duration::from_secs(5),
-            ReadFile { .. } | WriteFile { .. } => Duration::from_secs(30),
+            ReadFile { .. } | WriteFile { .. } | UntrackedLines { .. } => Duration::from_secs(30),
             CreateFileNew { .. } | CreateDir { .. } | Rename { .. } | Remove { .. } => {
                 Duration::from_secs(10)
             }
@@ -583,6 +588,7 @@ pub enum ReplyOk {
         meta: Meta,
     },
     Hits(Vec<SearchHit>),
+    LineCounts(Vec<u32>),
     ContentHits(ContentResults),
     Output(Output),
     WatchId(u64),

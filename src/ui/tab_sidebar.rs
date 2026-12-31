@@ -853,6 +853,15 @@ pub(crate) struct SidebarRecentState {
     pub(crate) in_flight: bool,
     pub(crate) last_fetched: Option<Instant>,
     pub(crate) generation: u64,
+    groups_cache: RefCell<Option<RecentGroupsCache>>,
+}
+
+struct RecentGroupsCache {
+    sessions: Vec<PastSession>,
+    active: HashSet<String>,
+    hidden: std::collections::BTreeSet<String>,
+    query: String,
+    groups: Vec<RecentProjectGroup>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3606,12 +3615,27 @@ impl Tty7App {
             return None;
         }
         let active_sessions = collect_active_session_keys(&self.tabs, cx);
-        let groups = build_recent_task_groups(
-            &self.sidebar_recent.sessions,
-            &active_sessions,
-            &cfg.hidden_agent_sessions,
-            query,
-        );
+        let mut cache = self.sidebar_recent.groups_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|c| {
+            c.sessions != self.sidebar_recent.sessions
+                || c.active != active_sessions
+                || c.hidden != cfg.hidden_agent_sessions
+                || c.query != query
+        }) {
+            *cache = Some(RecentGroupsCache {
+                groups: build_recent_task_groups(
+                    &self.sidebar_recent.sessions,
+                    &active_sessions,
+                    &cfg.hidden_agent_sessions,
+                    query,
+                ),
+                sessions: self.sidebar_recent.sessions.clone(),
+                active: active_sessions,
+                hidden: cfg.hidden_agent_sessions.clone(),
+                query: query.to_string(),
+            });
+        }
+        let groups = &cache.as_ref().unwrap().groups;
         if groups.is_empty() {
             return None;
         }

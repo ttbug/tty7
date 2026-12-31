@@ -4895,28 +4895,7 @@ impl TerminalView {
         if !claimed {
             return;
         }
-        let probe_cwd = cwd.clone();
-        let pane = cx.weak_entity();
-        crate::ui::host_ops::HostOps::run_detached(
-            host,
-            cx,
-            move |h| crate::terminal::git_status::probe_repo(h, &probe_cwd),
-            move |cx, result| {
-                use crate::terminal::git_status::RepoProbe;
-                let rerun = cx.update_global::<GitStatusCache, _>(|cache, _| match result {
-                    RepoProbe::Repo(snap) => cache.finish_probe(id, &cwd, Some(snap)),
-                    RepoProbe::NotARepo => cache.finish_probe(id, &cwd, None),
-                    RepoProbe::Failed => cache.fail_probe(id, &cwd),
-                });
-                if rerun {
-                    let _ = pane.update(cx, |view, cx| {
-                        if view.git_status_cwd.as_deref() == Some(&cwd) {
-                            view.refresh_git_status(Some(cwd), GitRefresh::Edge, cx);
-                        }
-                    });
-                }
-            },
-        );
+        crate::terminal::git_status::run_probe(host, id, cwd, cx);
     }
 
     /// Report an agent that has just started in this pane ([`AgentDetected`]),

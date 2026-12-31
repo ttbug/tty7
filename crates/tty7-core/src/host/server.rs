@@ -387,6 +387,7 @@ fn handshake<R: Read>(
         // request only needs a name so an older client's peer is never sent
         // it (see `RemoteHost::search_content`).
         feature::CONTENT_SEARCH.to_string(),
+        feature::UNTRACKED_LINES.to_string(),
     ];
     // Only where there are panes to ask about. A control peer serving no panes
     // would answer every ask with an empty list, which reads to a client as
@@ -642,6 +643,18 @@ fn run_request(
             let bytes = h.read_file(&path, max_bytes)?;
             let meta = h.stat(&path)?;
             (ReplyOk::FileMeta { meta }, bytes)
+        }
+        ControlRequest::UntrackedLines { root, paths } => {
+            if paths.len() > crate::core::git::diff::MAX_UNTRACKED {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "too many untracked paths",
+                ));
+            }
+            (
+                ReplyOk::LineCounts(crate::core::git::untracked_file_lines(h, &p(&root), &paths)),
+                Vec::new(),
+            )
         }
         ControlRequest::Search {
             roots,
@@ -3006,6 +3019,43 @@ mod tests {
                 assert!(matches!(reply, ControlReply::Ok(ReplyOk::FileMeta { .. })));
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn untracked_counts_run_on_the_peer_and_bound_the_path_count() {
+        let (mut client, _) = raw();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("one.txt"), b"a\nb\n").unwrap();
+        std::fs::write(tmp.path().join("binary"), b"a\0b").unwrap();
+        for (req_id, paths) in [
+            vec!["one.txt".into(), "binary".into(), "missing".into()],
+            vec!["x".into(); crate::core::git::diff::MAX_UNTRACKED + 1],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ControlClientMsg::Request {
+                req_id: req_id as u64 + 1,
+                req: ControlRequest::UntrackedLines {
+                    root: tmp.path().to_string_lossy().into_owned(),
+                    paths,
+                },
+            }
+            .encode(&mut client)
+            .unwrap();
+            client.flush().unwrap();
+            match ControlServerMsg::read(&mut client).unwrap() {
+                ControlServerMsg::Response {
+                    reply: ControlReply::Ok(ReplyOk::LineCounts(counts)),
+                    ..
+                } if req_id == 0 => assert_eq!(counts, vec![2, 0, 0]),
+                ControlServerMsg::Response {
+                    reply: ControlReply::Err(_),
+                    ..
+                } if req_id == 1 => {}
+                other => panic!("unexpected count response {other:?}"),
+            }
         }
     }
 

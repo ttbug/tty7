@@ -199,6 +199,26 @@ impl Host for RemoteHost {
         }
     }
 
+    fn untracked_lines(&self, root: &Path, paths: &[String]) -> Option<io::Result<Vec<u32>>> {
+        if !self
+            .client
+            .hello()
+            .has_feature(crate::daemon::control::feature::UNTRACKED_LINES)
+        {
+            return None;
+        }
+        Some(
+            self.call(ControlRequest::UntrackedLines {
+                root: wire_path(root),
+                paths: paths.to_vec(),
+            })
+            .and_then(|reply| match reply {
+                ReplyOk::LineCounts(counts) if counts.len() == paths.len() => Ok(counts),
+                other => Err(wrong_shape("untracked line counts", &other)),
+            }),
+        )
+    }
+
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
         match self.call(ControlRequest::Canonicalize { path: wire_path(p) })? {
             ReplyOk::Path(s) => Ok(PathBuf::from(s)),
@@ -784,6 +804,56 @@ mod tests {
             }),
             readonly: false,
         }
+    }
+
+    #[test]
+    fn untracked_counts_use_one_request_only_when_the_peer_supports_it() {
+        let paths = vec!["one.txt".to_string(), "two.txt".to_string()];
+        let (old, seen) =
+            host_with_peer('/', |_| panic!("old peer must not receive the new request"));
+        assert!(old.untracked_lines(Path::new("/repo"), &paths).is_none());
+        assert!(seen.try_recv().is_err());
+        let (legacy, legacy_seen) = host_with_peer('/', |req| match req {
+            ControlRequest::ReadFile { .. } => Some((
+                ControlReply::Ok(ReplyOk::FileMeta { meta: meta() }),
+                b"a\nb\n".to_vec(),
+            )),
+            other => panic!("legacy fallback sent {other:?}"),
+        });
+        assert_eq!(
+            crate::core::git::untracked_file_lines(&*legacy, Path::new("/repo"), &paths),
+            vec![2, 2]
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                legacy_seen.recv().unwrap(),
+                ControlRequest::ReadFile { .. }
+            ));
+        }
+        assert!(legacy_seen.try_recv().is_err());
+        let (host, seen) = host_with_peer_announcing(
+            '/',
+            &[crate::daemon::control::feature::UNTRACKED_LINES],
+            |req| match req {
+                ControlRequest::UntrackedLines { .. } => {
+                    Some((ControlReply::Ok(ReplyOk::LineCounts(vec![2, 3])), vec![]))
+                }
+                other => panic!("unexpected request {other:?}"),
+            },
+        );
+        assert_eq!(
+            crate::core::git::untracked_file_lines(&*host, Path::new("/repo"), &paths),
+            vec![2, 3]
+        );
+        assert_eq!(
+            seen.recv().unwrap(),
+            ControlRequest::UntrackedLines {
+                root: "/repo".into(),
+                paths
+            }
+        );
+        assert!(crate::core::git::untracked_file_lines(&*host, Path::new("/repo"), &[]).is_empty());
+        assert!(seen.try_recv().is_err());
     }
 
     fn host_with_peer<F>(

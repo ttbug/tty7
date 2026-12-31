@@ -217,15 +217,14 @@ impl HostOps {
         .detach();
     }
 
-    pub fn run_detached<T, E, F, L>(host: SharedHost, cx: &mut Context<E>, f: F, land: L)
+    pub fn run_detached<T, F, L>(host: SharedHost, cx: &mut App, f: F, land: L)
     where
-        E: 'static,
         T: Send + 'static,
         F: FnOnce(&dyn Host) -> T + Send + 'static,
         L: FnOnce(&mut App, T) + 'static,
     {
         tty7_core::host::register_ui_thread();
-        cx.spawn(async move |_this, cx| {
+        cx.spawn(async move |cx| {
             let Some(out) = off_thread(move || f(&*host)).await else {
                 return;
             };

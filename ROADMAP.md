@@ -2,6 +2,8 @@
 
 ## 当前阶段
 
+代码冗余与运行开销优化已完成实现及定向自动化验证，真实桌面与高延迟 SSH 的性能效果待实测。
+
 审查与交接已完成第四阶段的代码和模拟终端验证，待本地真实 Agent 与 SSH 联调。
 
 侧边栏视觉与信息层级重构，完善圆弧连线、Agent 状态动效与当前会话标题。
@@ -12,7 +14,11 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 
 ## 已完成
 
+- 2026-12-31 完成六类运行开销与冗余优化：Agent 标题共享 Codex 索引并按文件大小／修改时间失效，缓存 Claude／Codex 标题源文件位置并在源文件不可读时重新查找；Git 探测按已知仓库根目录合并，保留一次后续刷新并脱离最初窗格生命周期，清除宿主时隔离旧结果；新增能力协商的 `untracked-lines` 批量统计，远端只返回行数，保留 500 文件与既有字节预算，旧服务端逐文件回退，空列表零请求；侧栏缓存历史分组并随会话、活动／隐藏集合与搜索条件失效；工作区视图改为单个后台线程串行保存，仅保留一个待写快照，退出和释放时等待落盘；SSH 选项表复用已有实现，移除仅由测试调用的下载函数、对应测试及其孤立翻译键。核心相关 341 项与桌面相关 284 项测试通过，既有 2 项核心测试保持忽略；未重新打包或进行真实桌面／SSH 性能实测。
+
 - 2026-12-31 Apple Silicon DMG 本地构建：基于 HEAD `4ab40028` 与工作区未提交的 OSC 7577 改动，主程序和 updater release locked／offline 构建通过。产物 `dist/local-20261231-osc7577-1713-final/tty7-26.10.0-macos-arm64.dmg` 为 39376665 bytes，SHA-256 `b2c8559ef983c2f781225a44c2771a8e48afafb4bb85f1ee2536017d955d6ddc`；配套 ZIP 为 34426795 bytes，SHA-256 `92caf70a7964dd04f3002bc4b02bc64c99b282099852976549c83cbfc38d3b9e`。DMG CRC、只读挂载、版本 26.10.0、Applications 入口、ad-hoc 严格签名、ZIP 完整性及三个 arm64 二进制与 release UUID 一致均通过；未公证，尚未启动真实桌面验收。保留旧产物及构建中间目录。
+
+- 2026-12-31 在本轮运行开销优化后的工作区重新构建 Apple Silicon DMG：主程序与 updater release locked／offline 构建通过，三个包内 Mach-O 均为 arm64；DMG CRC 和配套 ZIP 完整性检查通过。产物位于 `dist/local-20261231-apple-silicon/`；使用 ad-hoc 签名，未公证。
 
 - 2026-12-31 完成本地 Codex 的 OSC 7577 首期接入：新增 `crates/tty7-core/src/core/program_resume.rs`，按 revision 0.6 校验报告认证、时间、字段、进程归属及可执行文件身份；macOS／Linux 本地 PTY 使用独立随机凭据，凭据不进入 `machine.json` 或命名文件，通过既有匿名 handoff 描述符保留。daemon 按输出顺序处理登记、切换及清除，将可选恢复记录沿 Agent 状态、机器树、布局和待连接窗格传递；保留显式清除状态，禁止旧启动参数／标题兜底复活被清除的会话。原窗格存活时继续 attach，重建时优先通过一次性私有记录和内部执行入口以结构化 argv 启动 Codex，保留绝对可执行文件路径及目录；等待本地 Shell 首提示符，30 秒未就绪时跳过，同一记录不自动重试。补齐正常退出后晚到的清除报告、普通终端标记重置、Shell 归属、可执行文件变化、跨窗格隔离、持久化与参数传递等回归。核心 470 项、界面 124 项测试及受影响包编译、格式和差异检查通过；未重新打包或替换安装，真实桌面及 Linux 验收仍待完成。
 
@@ -207,6 +213,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 
 ## 进行中
 
+- 运行开销优化待真实桌面多窗格、会话重启恢复与高延迟 SSH 性能实测；自动化已覆盖共享探测的排队刷新、索引重命名／删除／重建、保存合并与 flush、远端批量请求和旧服务端回退。
+
 - OSC 7577 待真实 Codex 桌面重启和 Linux 实机验收；已通过 macOS 原生 PTY 报告、内部执行器及 GPUI 回归。本轮仅接入 macOS／Linux 本地 Codex；Windows、远程工作区及原生 SSH 不提供新协议凭据。未重新打包、替换已安装应用或重启现有会话。
 
 - SSH 分组新建入口待真实桌面与 SSH 验收；普通 `ssh` 路径的 Agent 自动启动依赖远端 Shell 提示符集成，未收到提示符时继续等待，避免将命令发送到密码认证提示符。
@@ -234,6 +242,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 - 无。此前在 HEAD `0fb1808e` 隔离副本复现的两项 core 测试失败已修复，当前全量测试通过；真实 Agent 与 SSH 验收仍列于「进行中」。
 
 ## 最近验证
+
+- 2026-12-31 运行开销优化：`cargo test -p tty7-core --lib --offline --locked --quiet -- core::agent_history:: core::git:: daemon::remote:: --test-threads=4`（196 passed／2 ignored）；`host::remote:: host::server:: daemon::control::`（145 passed）在沙箱外通过，最终批量统计边界补验 2 项通过；桌面端 `terminal::git_status:: terminal::agent_title:: ui::tab_sidebar:: core::session:: ui::file_copy:: ui::host_ops:: ui::tree_sync:: ui::app::tests:: ui::i18n::`（284 passed）通过。五个受影响包的测试代码编译检查、格式及差异检查通过。仅有既有链接器 unwind 警告；未做真实桌面或 SSH 性能测量。
 
 - 2026-12-31 OSC 7577：`cargo test -p tty7-core --lib --offline --quiet -- core::program_resume:: core::machine:: core::agent_history:: core::cli_agent:: daemon::pane:: daemon::handoff:: daemon::control:: daemon::protocol:: --test-threads=4`（470 passed／0 failed）、`cargo test -p tty7 --bin tty7-app --offline --quiet -- ui::app::program_resume_gpui_tests:: terminal::view::gpui_tests::a_reported_session_id_asks_the_window_to_save ui::app::tests:: ui::tree_sync:: --test-threads=4`（124 passed／0 failed）通过。覆盖真实 PTY 登记／切换／清除、匿名 handoff、重启加载、旧记录兜底、退出后的清除竞态、普通标记重置、首提示符等待、一次性执行及含 Shell 特殊字符的路径。核心 socket 用例在沙箱外重跑通过；两项退出／重置回归先复现失败，再修复通过。`cargo check -p tty7 -p tty7-core -p tty7-server -p tty7-cli -p tty7-gateway --tests --offline --quiet`、`cargo fmt --all --check`、`git diff --check` 通过，仅有既有链接器 unwind 与依赖未来兼容性警告。未做真实 Codex 桌面重启或 Linux 运行验收。
 

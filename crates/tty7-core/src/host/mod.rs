@@ -291,6 +291,11 @@ pub trait Host: Send + Sync + 'static {
 
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>>;
 
+    /// Optional peer-side counting; older peers keep the per-file fallback.
+    fn untracked_lines(&self, _root: &Path, _paths: &[String]) -> Option<io::Result<Vec<u32>>> {
+        None
+    }
+
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf>;
 
     fn search(
