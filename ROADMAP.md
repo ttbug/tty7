@@ -10,6 +10,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 
 ## 已完成
 
+- 2026-12-31 解决 `main`（`b90e8a71`）合入 `feat/one` 的三处冲突：保留当前分支 Codex readout、无终端环境 Hook 路由、等待恢复与 MiniMax 归属保护，整合 main 的 Claude 后台任务、Stop 后工具恢复和压缩状态修复；保留自动合并的 SFTP 会话限额与失效恢复、标题字符及命名会话输入识别修复。核心模块 871 项、daemon 865 项、输入框 76 项、侧边栏及差异视图 154 项测试通过，冲突已暂存解决，尚未创建合并提交。
+
 - 2026-12-24 18:44 Apple Silicon DMG 本地构建（HEAD `a06b82d8`「Merge branch 'main' into feat/one」，包含工作区未提交的 Files & Diff 统计与差异视图改动）：`cargo build --release --locked --offline --target aarch64-apple-darwin`（7m35s，仅既有 `download_file` 未使用警告）与 updater（9.6s）构建通过。产物位于 `dist/local-20261224-build-1835/`，DMG 39353339 bytes、SHA-256 `9542e939c94af9180cd19373227fb24948b6d125ba6d6f20e990010ae995b851`；ZIP 34352792 bytes、SHA-256 `6f80d4ee0d0c3f56bff13aa7b1d069b65809134e1e6f98a6c8726e7b1c19c1aa`。DMG CRC VALID、只读挂载含 `tty7.app` 与 `Applications` 入口、版本 26.10.0、ad-hoc 严格签名、三个 thin arm64 可执行文件与 release UUID 逐一一致（`D878EFE9-AFF4-3949-9794-C7A1C73AD797`、`8C884713-E1C9-30DE-B5A8-44EDBC150681`、`352F5DBB-1385-3B30-8812-76D44B3F5E03`）、ZIP 完整性均通过。旧产物保留；未公证，仅供本机测试，尚未启动验证。
 
 - 2026-12-24 18:31 修复侧边栏 `Files & Diff` 统计漏计新建（untracked）文本文件行数：`crates/tty7-core/src/core/git/mod.rs` 新增共享的 `list_untracked`、`count_text_lines`、`untracked_file_lines` 并在 `probe_repo` 中按仓库根目录计入 untracked 文本行数（受单文件 4 MiB／总计 16 MiB 预算限制，忽略二进制、空文件与被忽略文件）；`crates/tty7-core/src/core/git/diff.rs` 为 `DiffSnapshot` 新增 `untracked_lines` 与 `untracked_added`，让 `totals()`／`stats()` 与 `probe_repo` 口径一致并在 `probe_diff` 中改用 `toplevel` 列举；`src/ui/diff_explorer.rs` 在 `collect_changed_entries` 中透传 untracked 文件行数；同步补齐 `src/ui/github/detail.rs`、`src/ui/diff_overlay.rs` 字面量与 `crates/tty7-core/src/host/remote.rs` 的 `GitStream` mock 分支。已通过 core 与桌面端定向测试及格式检查，待真实桌面核对。
@@ -222,6 +224,8 @@ Agent 状态已接入 OSC 7501 优先、Hook 兜底，代码级验证完成，�
 - 无。此前在 HEAD `0fb1808e` 隔离副本复现的两项 core 测试失败已修复，当前全量测试通过；真实 Agent 与 SSH 验收仍列于「进行中」。
 
 ## 最近验证
+
+- 2026-12-31 合并验证：`cargo test -p tty7-core --lib --offline --locked core:: -- --test-threads=4`（871 passed／3 ignored）、`cargo test -p tty7-core --lib --offline --locked daemon::`（865 passed／1 ignored）、`cargo test -p tty7 --bin tty7-app --offline --locked terminal::composer::`（76 passed）、`cargo test -p tty7 --bin tty7-app --offline --locked -- ui::tab_sidebar:: ui::agent_wheel:: ui::diff_explorer:: ui::diff_overlay::`（154 passed／1 ignored），均无失败。daemon 首次在沙箱内因 socket 权限失败，提升权限重跑通过。`cargo fmt --check`、工作区与暂存差异检查通过；未进行真实桌面、远端 SSH 或 DMG 打包验收。
 
 - 2026-12-24 18:31 侧边栏 `Files & Diff` untracked 行数统计修复验证：`cargo test -p tty7-core --lib --locked --offline -- core::git::`（143 passed／0 failed／2 ignored）、`cargo test -p tty7-core --lib --locked --offline -- a_remote_repo_probe`（1 passed／0 failed）、`cargo test -p tty7 --bin tty7-app --locked --offline -- terminal::git_status:: ui::diff_explorer:: ui::diff_overlay:: ui::tab_sidebar::`（170 passed／0 failed／1 ignored）及 `cargo fmt --check` 通过；仅有既有链接器 unwind 与依赖未来兼容性警告，未启动真实桌面或 SSH 端到端核对，未重新打包 DMG。
 

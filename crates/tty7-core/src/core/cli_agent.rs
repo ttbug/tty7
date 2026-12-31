@@ -1378,6 +1378,17 @@ impl AgentSessionState {
             }
             return;
         }
+        // A new tool can prove Claude resumed after Stop. A delayed tool
+        // completion cannot. Ignore unrelated starts before copying their
+        // session id or touching a pending permission request.
+        if ev.kind == AgentEventKind::ToolStart
+            && (ev.agent != Some(CLIAgent::Claude)
+                || self.status != AgentStatus::Done
+                || ev.session_id.is_none()
+                || ev.session_id != self.session_id)
+        {
+            return;
+        }
         // A status set before the first hook came from a desktop notification
         // — Crush's "turn completed", say — which says the pane wants a look,
         // not that a question is open. Taken for one, the first tool report
@@ -1413,7 +1424,9 @@ impl AgentSessionState {
                 self.status = AgentStatus::Idle;
                 self.message = None;
             }
-            AgentEventKind::PromptSubmit => {
+            AgentEventKind::PromptSubmit
+            | AgentEventKind::ToolStart
+            | AgentEventKind::BackgroundWork => {
                 self.status = AgentStatus::Working;
                 self.message = None;
             }
@@ -1490,6 +1503,8 @@ impl AgentSessionState {
 pub enum AgentEventKind {
     SessionStart,
     PromptSubmit,
+    ToolStart,
+    BackgroundWork,
     PermissionRequest,
     QuestionAsked,
     WaitingResolved,
